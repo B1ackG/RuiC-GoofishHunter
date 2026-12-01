@@ -121,14 +121,31 @@ export interface Watch extends WatchInput {
 export interface LlmResult {
   verdict?: 'buy' | 'watch' | 'skip' | string
   confidence?: number
+  ai_score?: number | null
   condition?: string
+  image_findings?: string[]
+  reply_analysis?: string
   missing_info?: string[]
   risks?: string[]
   ask_seller?: string
   summary?: string
   model?: string
   prompt_version?: string
+  invalid_verdict?: string
+  images_used?: number
+  vision_fallback?: boolean
+  vision_error?: string
   error?: string
+}
+
+export interface Followup {
+  id: number
+  item_id: string
+  watch_id: number | null
+  role: 'seller' | 'ai' | string
+  text: string
+  payload: LlmResult
+  created_at: string
 }
 
 export interface ItemRow {
@@ -151,6 +168,10 @@ export interface ItemRow {
   transport_fee: number | null
   status: string | null
   link: string | null
+  sold_at?: string | null
+  sold_reason?: string | null
+  sold_source?: 'auto' | 'manual' | 'feedback' | null
+  status_checked_at?: string | null
   feedback: FeedbackValue | null
   feedback_note: string | null
   desc?: string | null
@@ -158,11 +179,22 @@ export interface ItemRow {
   verdict?: string | null
   discount_pct?: number | null
   market_median?: number | null
+  market_p25?: number | null
+  market_p75?: number | null
+  market_basis?: string | null
   market_count?: number | null
   flags_json?: string[] | null
   reasons_json?: string[] | null
   breakdown_json?: Record<string, number> | null
   llm?: LlmResult | null
+  llm_verdict?: 'buy' | 'watch' | 'skip' | null
+  llm_confidence?: number | null
+  llm_ai_score?: number | null
+  llm_stale?: boolean
+  llm_at?: string | null
+  llm_error?: string | null
+  ai_conflict?: boolean
+  ai_conflict_reason?: string
   score_watch?: number | null
 }
 
@@ -173,6 +205,10 @@ export interface ScoreRecord {
   verdict: string
   market_median: number | null
   market_p25: number | null
+  market_p75: number | null
+  market_min: number | null
+  market_max: number | null
+  market_basis: string | null
   market_count: number | null
   discount_pct: number | null
   spec_key: string | null
@@ -181,6 +217,12 @@ export interface ScoreRecord {
   reasons_json: string[] | null
   llm_json: string | null
   llm: LlmResult | null
+  llm_verdict?: 'buy' | 'watch' | 'skip' | null
+  llm_confidence?: number | null
+  llm_ai_score?: number | null
+  llm_stale?: boolean
+  llm_at?: string | null
+  llm_error?: string | null
   scored_at: string
 }
 
@@ -213,12 +255,81 @@ export interface Seller {
 export interface ItemDetailPayload {
   item: ItemRow
   scores: ScoreRecord[]
+  selected_score: ScoreRecord | null
   snapshots: Snapshot[]
   seller: Seller | null
+  messages?: MessageRecord[]
+  followups?: Followup[]
+  market?: MarketSummary | null
+  price_track?: PriceTrack | null
+  competitors?: Competitor[]
+  prompt_version?: string
+}
+
+export interface MarketSummary {
+  count: number | null
+  median: number | null
+  p25: number | null
+  p75: number | null
+  min: number | null
+  max: number | null
+  basis: string
+}
+
+export interface PriceTrackPoint {
+  day: string
+  price: number
+}
+
+export interface PriceTrack {
+  samples: number
+  first_price?: number
+  current_price?: number
+  min_price?: number
+  max_price?: number
+  drop_count?: number
+  rise_count?: number
+  list_days?: number
+  want_from?: number | null
+  want_to?: number | null
+  points?: PriceTrackPoint[]
+}
+
+export interface Competitor {
+  item_id: string
+  title: string
+  price: number | null
+  spec_key?: string | null
+  labels?: Record<string, string> | null
+  seller_nick?: string | null
+  want_cnt?: number | null
+  publish_at?: string | null
+}
+
+export interface MessageRecord {
+  id: number
+  item_id: string
+  text: string
+  status: 'sent' | 'unconfirmed' | 'failed' | 'blocked' | string
+  reason: string | null
+  created_at: string
+  mode: string | null
+  screenshot: string | null
+}
+
+export interface ContactResult {
+  ok: boolean
+  code?: string
+  error?: string
+  duplicate?: boolean
+  message_id?: number | null
+  message?: MessageRecord
 }
 
 export interface Overview {
   total_items: number
+  active_items?: number
+  sold_items?: number
   today_items: number
   today_runs: number
   alerts_today: number
@@ -284,9 +395,13 @@ export interface Health {
   ok: boolean
   version: string
   time: string
+  pid?: number
+  restarting?: boolean
   data_dir: string
   headless: boolean
   browser: string
+  contact?: boolean
+  prompt_version?: string
 }
 
 export interface LogEvent {
@@ -297,6 +412,7 @@ export interface LogEvent {
   run?: number
   score?: number
   account?: string
+  items_changed?: boolean
 }
 
 export type SettingsPayload = Record<string, string>
@@ -305,6 +421,24 @@ export type SettingsPayload = Record<string, string>
 
 export function getHealth(): Promise<Health> {
   return get<Health>('/health')
+}
+
+export function restartService(): Promise<{ ok: boolean; restarting: boolean }> {
+  return send<{ ok: boolean; restarting: boolean }>('/system/restart', 'POST')
+}
+
+export async function waitUntilHealthy(timeoutMs = 25000): Promise<boolean> {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((resolve) => window.setTimeout(resolve, 400))
+    try {
+      const health = await getHealth()
+      if (health.ok && !health.restarting) return true
+    } catch {
+      // 进程还没起来
+    }
+  }
+  return false
 }
 
 export function getOverview(signal?: AbortSignal): Promise<Overview> {
@@ -341,12 +475,17 @@ export interface ItemsQuery {
   search?: string
   limit?: number
   offset?: number
-  order?: 'score' | 'new' | 'price' | 'discount'
+  order?: 'ai' | 'score' | 'new' | 'publish' | 'price' | 'discount'
   feedback?: string
+  include_gone?: boolean
+  ai?: '' | 'buy' | 'watch' | 'skip' | 'none' | 'stale' | 'conflict'
 }
 
-export function getItems(params: ItemsQuery = {}, signal?: AbortSignal): Promise<{ items: ItemRow[]; total: number }> {
-  return get<{ items: ItemRow[]; total: number }>(
+export function getItems(
+  params: ItemsQuery = {},
+  signal?: AbortSignal,
+): Promise<{ items: ItemRow[]; total: number; hidden: number }> {
+  return get<{ items: ItemRow[]; total: number; hidden: number }>(
     `/items${query({
       watch_id: params.watch_id,
       min_score: params.min_score,
@@ -355,9 +494,32 @@ export function getItems(params: ItemsQuery = {}, signal?: AbortSignal): Promise
       offset: params.offset,
       order: params.order,
       feedback: params.feedback,
+      include_gone: params.include_gone ? 1 : undefined,
+      ai: params.ai,
     })}`,
     signal,
   )
+}
+
+export function reviewItems(
+  itemIds: string[],
+  limit = 8,
+): Promise<{ started: boolean; queued: number; reason?: string }> {
+  return send<{ started: boolean; queued: number; reason?: string }>('/items/review', 'POST', {
+    item_ids: itemIds,
+    limit,
+  })
+}
+
+export function recheckItems(): Promise<{ started: boolean; queued: number; remaining: number }> {
+  return send<{ started: boolean; queued: number; remaining: number }>('/items/recheck', 'POST')
+}
+
+export function setItemSold(itemId: string, sold: boolean, reason = ''): Promise<{ ok: boolean; sold: boolean }> {
+  return send<{ ok: boolean; sold: boolean }>(`/items/${encodeURIComponent(itemId)}/status`, 'POST', {
+    sold,
+    reason,
+  })
 }
 
 export function getItem(itemId: string, watchId?: number, signal?: AbortSignal): Promise<ItemDetailPayload> {
@@ -366,6 +528,38 @@ export function getItem(itemId: string, watchId?: number, signal?: AbortSignal):
 
 export function setFeedback(itemId: string, feedback: FeedbackValue, note = ''): Promise<{ ok: boolean }> {
   return send<{ ok: boolean }>(`/items/${encodeURIComponent(itemId)}/feedback`, 'POST', { feedback, note })
+}
+
+export function adjudicateItem(itemId: string, watchId?: number): Promise<{ llm: LlmResult; watch_id: number }> {
+  return send<{ llm: LlmResult; watch_id: number }>(
+    `/items/${encodeURIComponent(itemId)}/adjudicate${query({ watch_id: watchId })}`,
+    'POST',
+  )
+}
+
+export function followupItem(
+  itemId: string,
+  text: string,
+  watchId?: number,
+): Promise<{ llm: LlmResult; watch_id: number; followups: Followup[] }> {
+  return send<{ llm: LlmResult; watch_id: number; followups: Followup[] }>(
+    `/items/${encodeURIComponent(itemId)}/followup`,
+    'POST',
+    { text, watch_id: watchId ?? null },
+  )
+}
+
+export function contactItem(
+  itemId: string,
+  text: string,
+  requestId: string,
+  watchId?: number,
+): Promise<ContactResult> {
+  return send<ContactResult>(`/items/${encodeURIComponent(itemId)}/contact`, 'POST', {
+    text,
+    request_id: requestId,
+    watch_id: watchId ?? null,
+  })
 }
 
 export function getRuns(limit = 30, signal?: AbortSignal): Promise<RunRow[]> {

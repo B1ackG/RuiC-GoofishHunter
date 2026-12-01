@@ -4,7 +4,7 @@ import asyncio
 import pytest
 
 from hunter import repo
-from hunter.models import ItemCard, ItemDetail, MarketStats, SellerInfo, Watch
+from hunter.models import ItemCard, ItemDetail, MarketStats, ScoreResult, SellerInfo, Watch
 from hunter.pipeline import Pipeline
 
 
@@ -50,6 +50,9 @@ class FakeAPI:
     async def seller_head(self, seller_id):
         return SellerInfo(seller_id=seller_id, credit_text="卖家信用极好", credit_level=6)
 
+    async def detail_probe(self, item_id):
+        return await self.detail(item_id), "SUCCESS::调用成功"
+
 
 def _card(item_id, price):
     return ItemCard(item_id=item_id, title=f"vivo X200 Pro 16+512 {item_id}", price=price,
@@ -89,10 +92,74 @@ def test_pipeline_end_to_end(fresh_db, monkeypatch):
     assert item["seller_id"] == "9001"      # 详情里的数字 ID 覆盖了列表里的加密 ID
     assert repo.snapshot_seen_in_watch("1001", watch.id)
 
-    # 第二轮：同一批商品、价格没变 → 不重复抓详情、不重复评分
+    # 第二轮：同一批商品、价格没变 → 不抓详情，但用缓存按当前中位价重算规则分
+    second_api = FakeAPI(cards)
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: second_api)
     result2 = asyncio.run(pipeline.run_watch(watch.id))
     assert result2["new"] == 0
-    assert result2["scored"] == 0
+    assert result2["scored"] == 2
+    assert second_api.detail_calls == 0
+
+
+def test_pipeline_adjudicates_when_notify_is_off(fresh_db, monkeypatch):
+    repo.settings_set({"llm_auto": "1"})   # 显式打开自动复核；默认是纯手动
+    calls = []
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs["title"])
+        return {"verdict": "watch", "confidence": 0.7, "summary": "值得聊",
+                "missing_info": [], "risks": [], "ask_seller": "电池健康？", "condition": "成色好"}
+
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", pages=1,
+                                    interval_sec=300, min_score=60, notify=False, use_llm=True))
+    for index, price in enumerate([2400, 2500, 2600, 2550]):
+        item_id = f"seed-{index}"
+        repo.item_upsert_card(_card(item_id, price))
+        repo.snapshot_add(item_id, watch.id, price, 1)
+
+    cards = [_card("1001", 2200)]
+    pipeline = Pipeline(hub=FakeHub())
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: FakeAPI(cards))
+    result = asyncio.run(pipeline.run_watch(watch.id))
+    assert result["status"] == "ok"
+    assert calls
+    scored = repo.score_get("1001", watch.id)
+    assert scored["llm"]["verdict"] == "watch"
+
+
+def test_pipeline_backfills_missing_llm_on_later_run(fresh_db, monkeypatch):
+    repo.settings_set({"llm_auto": "1"})
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: False)
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", pages=1,
+                                    interval_sec=300, min_score=60, notify=False, use_llm=True))
+    for index, price in enumerate([2400, 2500, 2600, 2550]):
+        item_id = f"seed-{index}"
+        repo.item_upsert_card(_card(item_id, price))
+        repo.snapshot_add(item_id, watch.id, price, 1)
+
+    cards = [_card("1001", 2200)]
+    pipeline = Pipeline(hub=FakeHub())
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: FakeAPI(cards))
+    first = asyncio.run(pipeline.run_watch(watch.id))
+    assert first["scored"] == 1
+    assert not repo.score_get("1001", watch.id).get("llm")
+
+    calls = []
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs["title"])
+        return {"verdict": "buy", "confidence": 0.8, "summary": "买",
+                "missing_info": [], "risks": [], "ask_seller": "能否验机", "condition": "几乎全新"}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    second = asyncio.run(pipeline.run_watch(watch.id))
+    assert second["scored"] == 1
+    assert calls
+    assert repo.score_get("1001", watch.id)["llm"]["verdict"] == "buy"
 
 
 def test_pipeline_marks_login_failure(fresh_db, monkeypatch):
@@ -111,3 +178,471 @@ def test_pipeline_marks_login_failure(fresh_db, monkeypatch):
     assert account and account["status"] == "login"
     runs = repo.runs_list(1)
     assert runs[0]["status"] == "login"
+
+
+# --------------------------------------------------------------------------- 在售状态
+def test_pipeline_sweeps_sold_items_out_of_library(fresh_db, monkeypatch):
+    """搜索结果里消失的旧商品会被回详情复核，确认已售/下架后从商品库收起。"""
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", pages=1,
+                                    interval_sec=300, notify=False))
+    for index, price in enumerate([2400, 2500, 2600, 2550]):
+        item_id = f"old-{index}"
+        repo.item_upsert_card(_card(item_id, price))
+        repo.score_upsert(item_id, watch.id, ScoreResult(score=90 - index, verdict="值得看"))
+
+    class GoneAPI(FakeAPI):
+        def __init__(self, cards, gone_ids):
+            super().__init__(cards)
+            self.gone_ids = set(gone_ids)
+
+        async def detail_probe(self, item_id):
+            status = "已售出" if item_id in self.gone_ids else "在线"
+            return ItemDetail(item_id=item_id, status=status), "SUCCESS::调用成功"
+
+    api = GoneAPI([_card("1001", 2200)], gone_ids={"old-0", "old-1"})
+    pipeline = Pipeline(hub=FakeHub())
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: api)
+
+    result = asyncio.run(pipeline.run_watch(watch.id))
+    assert result["status"] == "ok"
+    assert result["gone"] == 2
+    assert repo.item_get("old-0")["sold_at"]
+    assert repo.item_get("old-1")["sold_reason"] == "已售出"
+    assert repo.item_get("old-2")["sold_at"] is None
+    active = [row["item_id"] for row in repo.items_list(watch_id=watch.id, limit=20)]
+    assert "old-0" not in active and "old-1" not in active
+
+
+def test_recheck_aborts_on_risk_and_cools_down(fresh_db):
+    """复核撞到风控时必须立刻停手、进冷却，不能一条条继续打。"""
+    repo.account_ensure("default")
+
+    class RiskHub:
+        def __init__(self):
+            self.cooled = None
+
+        def session_lock(self, account):
+            return asyncio.Lock()
+
+        async def ensure_login(self, account, keyword=None):
+            from hunter.goofish.errors import RiskControl
+
+            raise RiskControl("RGV587_ERROR::SM::哎哟喂,被挤爆啦")
+
+        def start_cooldown(self, account, seconds):
+            self.cooled = (account, seconds)
+
+    hub = RiskHub()
+    pipeline = Pipeline(hub=hub)
+    result = asyncio.run(pipeline.recheck_status(limit=5))
+    assert result["error"] == "risk"
+    assert hub.cooled and hub.cooled[0] == "default" and hub.cooled[1] > 0
+    account = repo.account_get_by_name("default")
+    assert account["status"] == "risk"
+
+
+def test_pipeline_skips_item_sold_in_detail(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", pages=1,
+                                    interval_sec=300, notify=False))
+    for index, price in enumerate([2400, 2500, 2600, 2550]):
+        repo.item_upsert_card(_card(f"seed-{index}", price))
+
+    class SoldAPI(FakeAPI):
+        async def detail(self, item_id):
+            detail = await super().detail(item_id)
+            detail.status = "已售出"
+            return detail
+
+    pipeline = Pipeline(hub=FakeHub())
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: SoldAPI([_card("1001", 2200)]))
+
+    result = asyncio.run(pipeline.run_watch(watch.id))
+    assert result["status"] == "ok"
+    assert result["scored"] == 0
+    item = repo.item_get("1001")
+    assert item["sold_at"] and item["sold_reason"] == "已售出"
+    assert repo.score_get("1001", watch.id) is None
+
+
+# --------------------------------------------------------------------------- AI 复核
+def test_ai_review_is_manual_by_default(fresh_db, monkeypatch):
+    calls = []
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs["title"])
+        return {"verdict": "buy", "confidence": 0.8}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", pages=1,
+                                    interval_sec=300, notify=False, use_llm=True))
+    for index, price in enumerate([2400, 2500, 2600, 2550]):
+        repo.item_upsert_card(_card(f"seed-{index}", price))
+
+    pipeline = Pipeline(hub=FakeHub())
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: FakeAPI([_card("1001", 2200)]))
+    asyncio.run(pipeline.run_watch(watch.id))
+    assert calls == []
+    assert not (repo.score_get("1001", watch.id) or {}).get("llm")
+
+
+def test_manual_adjudicate_single_item(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.item_upsert_card(_card("1001", 2200))
+    # 带市场统计：scores 表只有 median/p25，没有 p75，手动复核要能容忍
+    repo.score_upsert("1001", watch.id, ScoreResult(
+        score=82, verdict="强烈推荐", market=MarketStats(count=60, median=247.0, p25=199.75)))
+    calls = []
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs["price"])
+        return {"verdict": "buy", "confidence": 0.8, "summary": "值得",
+                "missing_info": [], "risks": [], "ask_seller": "能验机吗", "condition": "好"}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    pipeline = Pipeline(hub=FakeHub())
+    result = asyncio.run(pipeline.adjudicate_item("1001"))
+    assert result["llm"]["verdict"] == "buy"
+    assert result["watch_id"] == watch.id
+    assert calls == [2200]
+    assert repo.score_get("1001", watch.id)["llm"]["verdict"] == "buy"
+
+
+def test_adjudicate_followup_persists_and_passes_history(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.item_upsert_card(_card("1001", 2200))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=80, verdict="值得看"))
+    calls = []
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs)
+        return {"verdict": "buy", "confidence": 0.9, "summary": "卖家回复可信，可以聊",
+                "ask_seller": "能约验机吗"}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    pipeline = Pipeline(hub=FakeHub())
+
+    first = asyncio.run(pipeline.adjudicate_followup("1001", "无拆修，电池 92%", watch.id))
+    assert first["llm"]["verdict"] == "buy"
+    assert [row["role"] for row in first["followups"]] == ["seller", "ai"]
+    assert calls[0]["seller_reply"] == "无拆修，电池 92%"
+    assert calls[0]["history"] == []
+
+    second = asyncio.run(pipeline.adjudicate_followup("1001", "可以验机", watch.id))
+    assert len(second["followups"]) == 4
+    # 历史里包含上一轮复核（AI）+ 第一轮卖家回复 + AI 回答
+    assert [row["role"] for row in calls[1]["history"]] == ["ai", "seller", "ai"]
+    assert repo.score_get("1001", watch.id)["llm"]["verdict"] == "buy"
+
+
+def test_adjudicate_followup_rejects_empty_text(fresh_db):
+    pipeline = Pipeline(hub=FakeHub())
+    assert "不能为空" in asyncio.run(pipeline.adjudicate_followup("1001", "   "))["error"]
+
+
+def test_manual_adjudicate_requires_ai_key(fresh_db, monkeypatch):
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: False)
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.item_upsert_card(_card("1001", 2200))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=82, verdict="强烈推荐"))
+    pipeline = Pipeline(hub=FakeHub())
+    result = asyncio.run(pipeline.adjudicate_item("1001"))
+    assert "AI 未启用" in result["error"]
+
+
+def test_manual_adjudicate_passes_market_track_and_competitors(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.item_upsert_card(_card("1001", 2200))
+    repo.item_set_spec("1001", "16+512")
+    repo.snapshot_add("1001", watch.id, 2200, 5)
+    for index, price in enumerate((2400, 2500, 2600, 2700)):
+        item_id = f"seed-{index}"
+        repo.item_upsert_card(_card(item_id, price))
+        repo.item_set_spec(item_id, "16+512")
+        repo.snapshot_add(item_id, watch.id, price, 1)
+    repo.score_upsert("1001", watch.id, ScoreResult(
+        score=82, verdict="强烈推荐",
+        market=MarketStats(count=5, median=2600, p25=2400, p75=2800, minimum=2200,
+                           maximum=3000, basis="同规格 512G · 5 个样本"),
+    ))
+    seen = {}
+
+    async def fake_adjudicate(**kwargs):
+        seen.update(kwargs)
+        return {"verdict": "watch", "confidence": 0.7}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_item("1001"))
+    assert result["llm"]["verdict"] == "watch"
+    assert seen["market"].p75 == 2800 and seen["market"].basis.startswith("同规格")
+    assert seen["track"]["samples"] == 1
+    assert len(seen["competitors"]) == 4
+    assert seen["item"]["item_id"] == "1001"
+
+
+def test_batch_adjudicate_skips_fresh_and_reviews_stale(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    for item_id in ("fresh", "stale"):
+        repo.item_upsert_card(_card(item_id, 2200))
+        repo.score_upsert(item_id, watch.id, ScoreResult(score=80, verdict="值得看"))
+        repo.score_set_llm(item_id, watch.id, {"verdict": "buy", "confidence": 0.8})
+    repo.llm_mark_stale("stale")
+    calls = []
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs["item"]["item_id"])
+        return {"verdict": "watch", "confidence": 0.6}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+
+    async def run():
+        result = await Pipeline(hub=FakeHub()).adjudicate_batch(
+            ["fresh", "stale", "missing"], limit=8
+        )
+        await asyncio.sleep(0.9)
+        return result
+
+    result = asyncio.run(run())
+    assert result["started"] is True and result["queued"] == 1
+    assert calls == ["stale"]
+    row = repo.score_get("stale", watch.id)
+    assert row["llm_verdict"] == "watch" and row["llm_stale"] is False
+
+
+def test_batch_adjudicate_no_candidates(fresh_db, monkeypatch):
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.item_upsert_card(_card("1001", 2200))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=80, verdict="值得看"))
+    repo.score_set_llm("1001", watch.id, {"verdict": "buy", "confidence": 0.8})
+    result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_batch(["1001"]))
+    assert result["started"] is False and result["queued"] == 0
+
+
+# --------------------------------------------------------------------------- 风控止损
+def test_score_all_stops_immediately_on_risk(fresh_db):
+    from hunter.goofish.errors import RiskControl
+
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    cards = [_card(f"c{index}", 2000 + index) for index in range(3)]
+    for card in cards:
+        repo.item_upsert_card(card)
+
+    class RiskAPI(FakeAPI):
+        def __init__(self, cards):
+            super().__init__(cards)
+            self.calls = 0
+
+        async def detail(self, item_id):
+            self.calls += 1
+            if self.calls == 2:
+                raise RiskControl("RGV587")
+            return await super().detail(item_id)
+
+    api = RiskAPI(cards)
+    with pytest.raises(RiskControl):
+        asyncio.run(Pipeline(hub=FakeHub())._score_all(
+            api, watch, cards, {card.item_id for card in cards}, []
+        ))
+    assert api.calls == 2
+
+
+def test_score_all_rescores_cached_without_network(fresh_db):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    card = _card("1001", 2200)
+    repo.item_upsert_card(card)
+    repo.snapshot_add("1001", watch.id, 2200, 1)
+    repo.score_upsert(
+        "1001", watch.id,
+        ScoreResult(score=50, verdict="观望", market=MarketStats(count=5, median=100)),
+    )
+
+    class CountingAPI(FakeAPI):
+        def __init__(self, cards):
+            super().__init__(cards)
+            self.head_calls = 0
+
+        async def seller_head(self, seller_id):
+            self.head_calls += 1
+            return await super().seller_head(seller_id)
+
+    api = CountingAPI([card])
+    results = asyncio.run(Pipeline(hub=FakeHub())._score_all(
+        api, watch, [card], set(), [(2400.0, "16+512"), (2500.0, "16+512"),
+                                    (2600.0, "16+512"), (2550.0, "16+512")],
+    ))
+    assert api.detail_calls == 0
+    assert api.head_calls == 0
+    assert results
+    row = repo.score_get("1001", watch.id)
+    assert row["score"] != 50
+    assert row["market_median"] == 2525.0
+
+
+def test_run_watch_risk_backoff_persists(fresh_db):
+    from datetime import datetime, timedelta
+
+    from hunter.goofish.errors import RiskControl
+
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+
+    class RiskHub(FakeHub):
+        def __init__(self):
+            super().__init__()
+            self.logins = 0
+
+        async def ensure_login(self, account, keyword=None):
+            self.logins += 1
+            raise RiskControl("RGV587 被挤爆啦")
+
+    pipeline = Pipeline(hub=RiskHub())
+    first = asyncio.run(pipeline.run_watch(watch.id))
+    assert first["status"] == "risk"
+    account = repo.account_get_by_name("default")
+    assert account["risk_strikes"] == 1 and account["cooldown_until"]
+
+    second = asyncio.run(pipeline.run_watch(watch.id))
+    assert second.get("skipped") and second.get("reason") == "cooldown"
+    account = repo.account_get_by_name("default")
+    assert account["risk_strikes"] == 1
+    assert pipeline.hub.logins == 1
+    updated = repo.watch_get(watch.id)
+    assert datetime.fromisoformat(updated.next_run_at) > datetime.now() + timedelta(seconds=60)
+
+    with repo.db() as conn:
+        conn.execute(
+            "UPDATE accounts SET cooldown_until = ? WHERE name = ?",
+            ((datetime.now() - timedelta(seconds=5)).isoformat(timespec="seconds"), "default"),
+        )
+    third = asyncio.run(pipeline.run_watch(watch.id))
+    assert third["status"] == "risk"
+    account = repo.account_get_by_name("default")
+    assert account["risk_strikes"] == 2
+    assert "60 分钟" in third["error"]
+    assert repo.account_cooldown_remaining("default") > 3000
+    assert pipeline.hub.logins == 2
+
+    repo.account_risk_clear("default")
+    assert repo.account_get_by_name("default")["risk_strikes"] == 0
+
+
+def test_recheck_skips_during_cooldown_without_strike(fresh_db):
+    repo.account_ensure("default")
+    repo.account_risk_bump("default", base_sec=900)
+
+    class ProbeHub(FakeHub):
+        async def ensure_login(self, account, keyword=None):
+            raise AssertionError("冷却期内不应再打网关")
+
+    result = asyncio.run(Pipeline(hub=ProbeHub()).recheck_status(limit=5))
+    assert result.get("skipped") and result.get("reason") == "cooldown"
+    assert repo.account_get_by_name("default")["risk_strikes"] == 1
+
+
+def test_defer_if_cooling_postpones_watch(fresh_db):
+    from datetime import datetime, timedelta
+
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.account_ensure("default")
+    repo.account_risk_bump("default", base_sec=900)
+    pipeline = Pipeline(hub=FakeHub())
+    assert pipeline.defer_if_cooling(watch) is True
+    updated = repo.watch_get(watch.id)
+    assert datetime.fromisoformat(updated.next_run_at) > datetime.now() + timedelta(seconds=800)
+
+
+def test_detail_does_not_fall_back_to_mtop():
+    from hunter.goofish.api import GoofishAPI
+
+    class Hub:
+        def __init__(self):
+            self.direct = 0
+
+        async def page_detail(self, account, item_id, wait_ms=30_000):
+            return None
+
+        async def call(self, *args, **kwargs):
+            self.direct += 1
+            raise AssertionError("detail should not fall back to mtop")
+
+    hub = Hub()
+    result = asyncio.run(GoofishAPI(hub, "default").detail("1001"))
+    assert result is None
+    assert hub.direct == 0
+
+
+# --------------------------------------------------------------------------- 告警门控
+def _notify_fixture(watch, item_id, price, verdict=None, confidence=0.8):
+    repo.item_upsert_card(_card(item_id, price))
+    repo.score_upsert(item_id, watch.id, ScoreResult(score=80, verdict="强烈推荐"))
+    if verdict:
+        repo.score_set_llm(item_id, watch.id, {"verdict": verdict, "confidence": confidence})
+    item = repo.item_get(item_id)
+    score = {"score": 80, "verdict": "强烈推荐", "reasons": [], "flags": [],
+             "breakdown": {}, "discount_pct": None, "market_median": None, "market_count": 0}
+    return {"item": item, "score": score}
+
+
+def test_notify_gate_drops_confident_skip(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
+                                    min_score=60, notify=True))
+    entry = _notify_fixture(watch, "1001", 2200, verdict="skip", confidence=0.8)
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"console": True}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
+    assert sent == [] and calls == []
+
+
+def test_notify_gate_keeps_low_confidence_skip(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
+                                    min_score=60, notify=True))
+    entry = _notify_fixture(watch, "1002", 2100, verdict="skip", confidence=0.4)
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"console": True}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
+    assert len(sent) == 1 and len(calls) == 1
+
+
+def test_notify_gate_passes_items_without_llm(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
+                                    min_score=60, notify=True))
+    entry = _notify_fixture(watch, "1003", 2000)
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"console": True}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
+    assert len(sent) == 1 and len(calls) == 1
+
+
+def test_notify_gate_can_be_disabled(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
+                                    min_score=60, notify=True))
+    entry = _notify_fixture(watch, "1004", 1900, verdict="skip", confidence=0.9)
+    repo.settings_set({"llm_gate_alerts": "0"})
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"console": True}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
+    assert len(sent) == 1 and len(calls) == 1

@@ -40,7 +40,7 @@ const relative = computed(() => relativeText(props.price, props.median))
     </div>
 
     <div v-if="showLabels" class="mt-1.5 flex items-baseline justify-between gap-2 text-[10px] leading-none">
-      <span class="truncate text-muted">中位 {{ fmtMoney(median, '样本不足') }}</span>
+      <span class="truncate text-muted">下四分位 {{ fmtMoney(median, '样本不足') }}</span>
       <span
         class="num shrink-0 font-medium"
         :class="geometry ? (geometry.below ? 'text-jade' : 'text-red') : 'text-muted'"

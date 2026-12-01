@@ -59,9 +59,13 @@ def format_alert(item: dict, score: dict, *, base_url: str = "") -> tuple[str, s
         lines.append(f"问卖家：{llm['ask_seller']}")
     if llm.get("summary"):
         lines.append(f"AI：{llm['summary']}")
+    verdict_label = {"buy": "AI值得买", "watch": "AI再观察"}.get(str(llm.get("verdict") or ""), "")
+    if llm.get("ai_score") is not None:
+        lines.append(f"AI 综合：{llm['ai_score']}/100")
     link = item.get("link") or f"https://www.goofish.com/item?id={item.get('item_id')}"
     lines.append(link)
-    title = f"【{score.get('score', 0)}分·{score.get('verdict', '')}】{item.get('title', '')[:24]}"
+    suffix = f"·{verdict_label}" if verdict_label else ""
+    title = f"【{score.get('score', 0)}分·{score.get('verdict', '')}{suffix}】{item.get('title', '')[:24]}"
     return title, "\n".join(lines)
 
 

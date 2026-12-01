@@ -166,12 +166,12 @@ class MarketStats:
 
     @property
     def ready(self) -> bool:
-        return self.count >= 3 and self.median is not None
+        return self.count >= 3 and self.median is not None and self.p25 is not None
 
     def discount_pct(self, price: Optional[float]) -> Optional[float]:
-        if price is None or not self.median:
+        if price is None or not self.p25:
             return None
-        return round((self.median - price) / self.median * 100, 1)
+        return round((self.p25 - price) / self.p25 * 100, 1)
 
 
 @dataclass

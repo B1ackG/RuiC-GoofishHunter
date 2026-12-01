@@ -1,6 +1,8 @@
 """打分规则测试：好货要高分、硬伤要劝退、贵货不能装便宜。"""
 from hunter.models import MarketStats, SellerInfo
-from hunter.scoring.rules import condition_grade, score_item, seller_trust
+from hunter.scoring.rules import (
+    condition_grade, exclude_tokens, score_item, seller_trust, title_hits_keyword,
+)
 
 
 def _market(median=2600.0, count=8):
@@ -33,8 +35,8 @@ def test_cheap_almost_new_good_seller_scores_high():
     )
     assert result.score >= 75, result
     assert result.verdict in {"强烈推荐", "值得看"}
-    assert "比同规格 16+512 中位价低" in " ".join(result.reasons)
-    assert result.discount_pct and result.discount_pct > 15
+    assert "比同规格 16+512 下四分位低" in " ".join(result.reasons)
+    assert result.discount_pct and result.discount_pct > 10
 
 
 def test_water_damage_is_hard_skip():
@@ -126,4 +128,42 @@ def test_title_mismatch_penalized():
         labels={"成色": "几乎全新"}, seller=_seller(), keyword="vivo x200 pro",
     )
     assert mismatched.score < matched.score
+    assert mismatched.score <= matched.score - 25
     assert "标题未命中关键词" in mismatched.flags
+    assert mismatched.breakdown["匹配"] == -25
+
+
+def test_title_hits_keyword_requires_every_token():
+    assert title_hits_keyword("vivo X200 Pro 16+512", "vivo x200 pro")
+    assert not title_hits_keyword("出一台 vivo 充电器", "vivo x200 pro")
+    assert not title_hits_keyword("充电器 通用", "vivo x200 pro")
+    assert title_hits_keyword("anything", "")
+    assert not title_hits_keyword("anything", "ab cd")
+
+    keyword = "捷安特 escape E+"
+    assert title_hits_keyword("捷安特 Escape E+ 电助力", keyword)
+    assert title_hits_keyword("捷安特ESCAPE E＋ 9成新", keyword)
+    assert not title_hits_keyword("捷安特 ATX 山地车", keyword)
+    assert not title_hits_keyword("Giant escape 2 公路车", keyword)
+    assert not title_hits_keyword("捷安特 escape 2", keyword)
+
+
+def test_title_hits_keyword_respects_note_exclusions():
+    keyword = "捷安特 escape E+"
+    assert exclude_tokens("不要套装 不要配件") == ["套装", "配件"]
+    assert exclude_tokens("不要非原装") == ["非原装"]
+    assert exclude_tokens("不要套装，不要配件、别贴纸") == ["套装", "配件", "贴纸"]
+
+    assert title_hits_keyword("捷安特 Escape E+ 电助力", keyword, "不要套装")
+    assert not title_hits_keyword("捷安特 Escape E+ 摄影套装", keyword, "不要套装")
+    assert not title_hits_keyword("捷安特 Escape E+ 非原装", keyword, "不要非原装")
+    assert title_hits_keyword("捷安特 Escape E+ 原装全套", keyword, "不要非原装")
+    assert title_hits_keyword("捷安特 Escape E+ 摄影套装", keyword, "")
+
+    banned = score_item(
+        title="vivo X200 Pro 摄影套装", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(),
+        keyword="vivo x200 pro", note="不要套装",
+    )
+    assert "标题未命中关键词" in banned.flags
+    assert banned.breakdown["匹配"] == -25

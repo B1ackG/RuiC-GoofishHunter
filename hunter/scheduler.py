@@ -43,6 +43,8 @@ class Scheduler:
                 for watch in due:
                     if watch.id is None:
                         continue
+                    if self.pipeline.defer_if_cooling(watch):
+                        continue
                     asyncio.create_task(self._run_one(watch.id, watch.name))
                 await asyncio.sleep(self.tick_seconds + random.uniform(0, 3))
             except asyncio.CancelledError:

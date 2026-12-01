@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import traceback
 from datetime import datetime
 from typing import Optional
@@ -19,13 +20,19 @@ from hunter.db import init_db
 from hunter.config import RUNTIME
 from hunter.goofish import parsers
 from hunter.goofish.api import GoofishAPI
-from hunter.goofish.errors import ApiError, LoginRequired, RiskControl
+from hunter.goofish.errors import ApiError, ChatPageUnusable, LoginRequired, RiskControl
+
+
+def _is_cooldown_notice(exc: BaseException) -> bool:
+    """ensure_login / send_chat 在已冷却时抛的提示，不是一次新的风控命中。"""
+    return "风控冷却中" in str(exc)
 from hunter.goofish.query import SearchQuery
 from hunter.goofish.session import BrowserHub
 from hunter.logbus import BUS
 from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo, Watch
 from hunter.notify import digest_text, format_alert, in_quiet_hours, send
 from hunter.scoring import llm
+from hunter.scoring import images as image_tools
 from hunter.scoring.market import build_market
 from hunter.scoring.rules import score_item
 
@@ -35,6 +42,9 @@ class Pipeline:
         self.hub = hub or BrowserHub()
         self._running: set[int] = set()
         self._account_sellers_fetched: dict[int, int] = {}
+        self._sweeping = False
+        self._adjudicating: set[str] = set()
+        self._sending: set[str] = set()
 
     # ------------------------------------------------------------------ 入口
     async def run_watch(self, watch_id: int, trigger: str = "manual") -> dict:
@@ -46,13 +56,24 @@ class Pipeline:
             BUS.emit("warn", f"「{watch.name}」正在运行，跳过本次触发", watch=watch.name)
             return {"skipped": True, "reason": "running"}
 
+        account = self._account_for(watch)
+        remaining = self._cooldown_left(account)
+        if remaining > 0:
+            repo.watches_postpone_account(account, int(remaining))
+            BUS.emit(
+                "info",
+                f"「{watch.name}」风控冷却中，跳过本轮，还需约 {int(remaining // 60) + 1} 分钟",
+                watch=watch.name,
+            )
+            return {"skipped": True, "reason": "cooldown", "cooldown_remaining": int(remaining)}
+
         self._running.add(watch_id)
         self._account_sellers_fetched[watch_id] = 0
         run_id = repo.run_start(watch_id)
-        stats = {"found": 0, "new": 0, "scored": 0, "alerted": 0, "failed_detail": 0}
+        stats = {"found": 0, "new": 0, "scored": 0, "alerted": 0, "failed_detail": 0,
+                 "status_checked": 0, "gone": 0}
         BUS.emit("info", f"开始扫描「{watch.name}」：{watch.keyword}", watch=watch.name, run=run_id)
 
-        account = self._account_for(watch)
         try:
             # 同一个账号的页面只能被一轮扫描使用：否则一轮在导航、另一轮在 evaluate，
             # 页面会被互相关掉（TargetClosedError）或把网关打成超时。
@@ -74,6 +95,11 @@ class Pipeline:
                 scored = await self._score_all(api, watch, cards, fresh_ids, samples)
                 stats["scored"] = len(scored)
 
+                settings = repo.settings_all()
+                checked, gone = await self._sweep_status(api, watch, cards, settings)
+                stats["status_checked"] = checked
+                stats["gone"] = gone
+                await self._adjudicate_all(watch, scored, settings)
                 alerts = await self._notify(watch, scored)
                 stats["alerted"] = len(alerts)
 
@@ -85,14 +111,29 @@ class Pipeline:
                     await self.hub.save_state(account)
                 except Exception:  # noqa: BLE001
                     pass
-                repo.run_finish(run_id, status="ok", **stats)
+                repo.run_finish(run_id, status="ok", stats_json=stats, **stats)
+                self._risk_clear(account)
                 BUS.emit("ok", f"「{watch.name}」完成：{len(scored)} 条已评分，{len(alerts)} 条推送", watch=watch.name)
                 return {"run_id": run_id, "status": "ok", **stats}
 
         except LoginRequired as exc:
             return self._fail(run_id, watch, "login", f"登录态失效：{exc}", stats)
         except RiskControl as exc:
-            return self._fail(run_id, watch, "risk", f"触发风控：{exc}（建议停 1–2 小时再跑）", stats)
+            if _is_cooldown_notice(exc):
+                left = self._cooldown_left(account)
+                minutes = max(1, int(left // 60) + 1)
+                BUS.emit("info", f"「{watch.name}」风控冷却中，跳过本轮，还需约 {minutes} 分钟",
+                         watch=watch.name, run=run_id)
+                repo.run_finish(run_id, status="skipped",
+                                error=f"风控冷却中，还需约 {minutes} 分钟", **stats)
+                return {"run_id": run_id, "skipped": True, "reason": "cooldown",
+                        "cooldown_remaining": int(left), **stats}
+            seconds, strikes = self._risk_backoff(account, str(exc))
+            return self._fail(
+                run_id, watch, "risk",
+                f"触发风控（第 {strikes} 次）：{exc}，已冷却 {max(1, seconds // 60)} 分钟",
+                stats,
+            )
         except ApiError as exc:
             return self._fail(run_id, watch, "error", f"接口返回错误：{exc}", stats)
         except Exception as exc:  # noqa: BLE001
@@ -101,6 +142,9 @@ class Pipeline:
         finally:
             self._running.discard(watch_id)
             repo.watch_touch_run(watch_id)
+            left = self._cooldown_left(account)
+            if left > 0:
+                repo.watches_postpone_account(account, int(left))
 
     def _fail(self, run_id: int, watch: Watch, status: str, message: str, stats: dict) -> dict:
         BUS.emit("error", message, watch=watch.name, run=run_id)
@@ -117,11 +161,57 @@ class Pipeline:
             account = repo.account_get(watch.account_id)
             if account:
                 return account["name"]
+        return self._default_account()
+
+    def _default_account(self) -> str:
         accounts = repo.accounts_list()
         if accounts:
             return accounts[0]["name"]
         repo.account_ensure("default")
         return "default"
+
+    def _cooldown_left(self, account: str) -> float:
+        """内存冷却和库里截止时间取较大值，避免重启后只看一边。"""
+        hub_left = 0.0
+        if hasattr(self.hub, "cooldown_remaining"):
+            hub_left = float(self.hub.cooldown_remaining(account) or 0)
+        return max(hub_left, float(repo.account_cooldown_remaining(account) or 0))
+
+    def cooldown_left(self, account: str | None = None) -> float:
+        return self._cooldown_left(account or self._default_account())
+
+    def defer_if_cooling(self, watch: Watch) -> bool:
+        """账号还在冷却则推迟该关注，返回 True 表示调度器应跳过。"""
+        account = self._account_for(watch)
+        remaining = self._cooldown_left(account)
+        if remaining <= 0:
+            return False
+        repo.watches_postpone_account(account, int(remaining))
+        return True
+
+    def _risk_backoff(self, account: str, message: str) -> tuple[int, int]:
+        """风控连击退避：15m → 1h → 4h → 12h，并把截止时间落库，重启后继续生效。"""
+        seconds, strikes = repo.account_risk_bump(account, base_sec=RUNTIME.cooldown_sec)
+        if hasattr(self.hub, "start_cooldown"):
+            self.hub.start_cooldown(account, seconds)
+        row = repo.account_get_by_name(account)
+        if row:
+            repo.account_set_status(row["id"], "risk", message)
+        repo.watches_postpone_account(account, seconds)
+        BUS.emit("warn", f"风控第 {strikes} 次，冷却 {max(1, seconds // 60)} 分钟")
+        return seconds, strikes
+
+    def _risk_clear(self, account: str) -> None:
+        """成功跑完才清零；冷却期内不会走到这里。"""
+        repo.account_risk_clear(account)
+        if hasattr(self.hub, "clear_cooldown"):
+            self.hub.clear_cooldown(account)
+
+    def is_running(self) -> bool:
+        return bool(self._running)
+
+    def is_sweeping(self) -> bool:
+        return bool(self._sweeping)
 
     async def _collect(self, api: GoofishAPI, watch: Watch) -> list:
         query = SearchQuery(
@@ -174,34 +264,68 @@ class Pipeline:
             card for card in cards
             if card.item_id in fresh_ids or repo.score_get(card.item_id, watch.id) is None
         ]
-        if not pending:
+        pending_ids = {card.item_id for card in pending}
+        cached = [card for card in cards if card.item_id not in pending_ids]
+        if not pending and not cached:
             return []
         settings = repo.settings_all()
         min_samples = int(settings.get("min_samples") or 4)
-        semaphore = asyncio.Semaphore(RUNTIME.detail_concurrency)
         scored: list[dict] = []
 
-        async def worker(card):
-            async with semaphore:
-                return await self._score_one(api, watch, card, samples, min_samples, settings)
-
-        for result in await asyncio.gather(*(worker(card) for card in pending), return_exceptions=True):
-            if isinstance(result, Exception):
-                BUS.emit("warn", f"评分失败：{result}", watch=watch.name)
+        # 详情必须串行：并发抓详情是之前撞风控的主要放大器。
+        # 一旦命中风控/登录失效，立刻放弃剩余条目，别把一次失败放大成几十次。
+        for index, card in enumerate(pending):
+            try:
+                result = await self._score_one(api, watch, card, samples, min_samples, settings)
+            except (LoginRequired, RiskControl) as exc:
+                left = len(pending) - index - 1
+                if left:
+                    BUS.emit("warn", f"命中风控，剩余 {left} 条本轮跳过，不再继续抓详情",
+                             watch=watch.name)
+                raise exc
+            except Exception as exc:  # noqa: BLE001
+                BUS.emit("warn", f"评分失败：{exc}", watch=watch.name)
                 continue
             if result:
                 scored.append(result)
+
+        # 已有评分的条目用库内缓存按新中位价重算，不抓详情、不打卖家主页
+        refreshed = 0
+        for card in cached:
+            try:
+                result = await self._score_one(
+                    api, watch, card, samples, min_samples, settings, allow_network=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                BUS.emit("warn", f"缓存重算失败：{exc}", watch=watch.name)
+                continue
+            if result:
+                scored.append(result)
+                refreshed += 1
+        if refreshed:
+            BUS.emit(
+                "info",
+                f"按标题命中样本重算了 {refreshed} 条规则分",
+                watch=watch.name,
+                items_changed=True,
+            )
+
         scored.sort(key=lambda entry: entry["score"]["score"], reverse=True)
         return scored
 
-    async def _score_one(self, api, watch, card, samples, min_samples, settings) -> Optional[dict]:
+    async def _score_one(self, api, watch, card, samples, min_samples, settings,
+                         *, allow_network: bool = True) -> Optional[dict]:
         item = repo.item_get(card.item_id)
         if item is None:
+            return None
+        if item.get("sold_at"):
+            # 人工标记过已售，就别再为它评分/推送了
             return None
 
         detail = self._load_detail(item)
         cached_detail = detail is not None
-        if detail is None and repo.item_needs_detail(item, RUNTIME.detail_ttl_hours):
+        if (detail is None and allow_network
+                and repo.item_needs_detail(item, RUNTIME.detail_ttl_hours)):
             try:
                 detail = await api.detail(card.item_id)
             except (LoginRequired, RiskControl):
@@ -217,6 +341,14 @@ class Pipeline:
             repo.item_apply_detail(detail, touch=False)
             item = repo.item_get(card.item_id) or item
 
+        # 详情顺手告诉我它已经卖掉/下架了：直接归档，别浪费分数和推送
+        gone = parsers.detail_gone(detail) if detail else ""
+        if gone:
+            repo.item_status_update(card.item_id, status=detail.status, gone_reason=gone, source="auto")
+            BUS.emit("info", f"{gone}，已归档：{item.get('title', '')[:24]}",
+                     watch=watch.name, item=card.item_id)
+            return None
+
         labels = detail.labels if detail else (item.get("labels_json") or {})
         desc = detail.desc if detail else (item.get("desc") or "")
         spec = (detail.spec if detail else item.get("spec_key") or "") or parsers.spec_from_text(
@@ -225,7 +357,9 @@ class Pipeline:
         if spec and not item.get("spec_key"):
             repo.item_set_spec(card.item_id, spec)
             item["spec_key"] = spec
-        seller = await self._seller_for(api, detail, item, settings, watch)
+        seller = await self._seller_for(
+            api, detail, item, settings, watch, allow_network=allow_network,
+        )
 
         bucket = parsers.storage_bucket(spec)
         market = build_market(samples, item_spec=bucket, min_samples=min_samples)
@@ -240,16 +374,18 @@ class Pipeline:
             want_cnt=item.get("want_cnt"),
             transport_fee=item.get("transport_fee"),
             keyword=watch.keyword,
+            note=watch.note,
             spec=spec,
         )
         repo.score_upsert(card.item_id, watch.id, result)
-        BUS.emit(
-            "score",
-            f"{result.score} 分 · {result.verdict} · {item.get('title', '')[:26]}",
-            watch=watch.name,
-            item=card.item_id,
-            score=result.score,
-        )
+        if allow_network:
+            BUS.emit(
+                "score",
+                f"{result.score} 分 · {result.verdict} · {item.get('title', '')[:26]}",
+                watch=watch.name,
+                item=card.item_id,
+                score=result.score,
+            )
         return {
             "item": item,
             "score": self._score_dict(result),
@@ -267,7 +403,8 @@ class Pipeline:
         except (json.JSONDecodeError, TypeError):
             return None
 
-    async def _seller_for(self, api, detail, item, settings, watch) -> Optional[SellerInfo]:
+    async def _seller_for(self, api, detail, item, settings, watch,
+                         *, allow_network: bool = True) -> Optional[SellerInfo]:
         seller = detail.seller if detail else None
         seller_id = seller.seller_id if seller else (item.get("seller_id") or "")
         if not seller_id:
@@ -280,6 +417,8 @@ class Pipeline:
             return merged
         if seller:
             repo.seller_upsert(seller)
+        if not allow_network:
+            return seller
         # 卖家主页只补一次，且限制每轮条数，避免第一轮就把时间花在这上面
         budget = int(settings.get("seller_head_budget") or 10)
         run_budget = self._account_sellers_fetched.setdefault(watch.id or 0, 0)
@@ -314,9 +453,191 @@ class Pipeline:
             "breakdown": result.breakdown,
             "discount_pct": result.discount_pct,
             "market_median": market.median,
+            "market_p25": market.p25,
+            "market_p75": market.p75,
+            "market_min": market.minimum,
+            "market_max": market.maximum,
             "market_count": market.count,
             "market_basis": market.basis,
         }
+
+    def _llm_context(self, item: dict, watch_id: int, settings: dict) -> dict:
+        """把「竞品 + 价格轨迹 + 商品本身」打包给 prompt；任何一项缺失都不影响复核。"""
+        limit = max(1, min(int(settings.get("llm_competitor_n") or 6), 8))
+        return {
+            "item": item,
+            "track": repo.price_track(item.get("item_id") or ""),
+            "competitors": repo.market_competitors(
+                watch_id,
+                spec_key=item.get("spec_key") or "",
+                exclude_item_id=item.get("item_id") or "",
+                limit=limit,
+            ),
+        }
+
+    async def _llm_images(self, item: dict, settings: dict) -> list[str]:
+        """按设置抓取实拍图；失败就当没有图，不阻断文字复核。"""
+        if settings.get("llm_vision_enabled", "1") != "1":
+            return []
+        try:
+            limit = max(0, min(int(settings.get("llm_max_images") or 3), 5))
+        except (TypeError, ValueError):
+            limit = 3
+        if limit <= 0:
+            return []
+        try:
+            return await image_tools.fetch_image_data_urls(item, limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            BUS.emit("warn", f"实拍图获取失败，本次只用文字复核：{exc}",
+                     item=item.get("item_id") or None)
+            return []
+
+    # ------------------------------------------------------------------ 在售状态
+    async def _sweep_status(self, api: GoofishAPI, watch: Watch, cards: list,
+                            settings: dict) -> tuple[int, int]:
+        """把「搜索结果里已经消失」的旧商品挑几条回详情确认在售状态。
+
+        卖掉的商品会从搜索结果里消失，但热门关键词下老商品也会被新货挤出窗口，
+        所以「消失」只用来挑候选，结论一律由详情接口下 —— 不靠猜。
+        """
+        budget = max(0, int(settings.get("status_check_budget") or 0))
+        if budget <= 0:
+            return 0, 0
+        ttl = max(1, int(settings.get("status_check_ttl_hours") or 12))
+        seen = {card.item_id for card in cards}
+        floor = self._window_floor(watch, cards)
+        rows = repo.items_status_candidates(
+            watch_id=watch.id, ttl_hours=ttl, limit=max(budget * 6, 40)
+        )
+        candidates: list[tuple[int, dict]] = []
+        for row in rows:
+            if row["item_id"] in seen:
+                continue
+            if floor and row.get("publish_at") and row["publish_at"] >= floor:
+                priority = 0          # 本该还在窗口里，却没出现：最可疑
+            elif _hours_since(row.get("last_seen_at")) <= 24:
+                priority = 1          # 今天还见过，这一轮没了
+            else:
+                priority = 2          # 更早的存量，顺手清理
+            candidates.append((priority, row))
+        candidates.sort(key=lambda entry: (entry[0], -(entry[1].get("score") or 0)))
+
+        checked = gone = 0
+        for _, row in candidates[:budget]:
+            reason = await self._probe_status(api, row["item_id"], row.get("title") or "")
+            checked += 1
+            if reason:
+                gone += 1
+        if checked:
+            BUS.emit("info", f"复核 {checked} 条在售状态：{gone} 条已售/下架，其余仍在售",
+                     watch=watch.name, items_changed=gone > 0)
+        return checked, gone
+
+    @staticmethod
+    def _window_floor(watch: Watch, cards: list) -> Optional[str]:
+        """本轮搜索窗口的「最老一条」；最新发布排序下，比它新的商品本该还在结果里。"""
+        if watch.sort != "newest":
+            return None
+        stamps = [card.publish_at for card in cards if card.publish_at]
+        return min(stamps) if stamps else None
+
+    async def _probe_status(self, api: GoofishAPI, item_id: str, title: str = "") -> str:
+        try:
+            detail, ret = await api.detail_probe(item_id)
+        except (LoginRequired, RiskControl):
+            raise
+        except ApiError as exc:
+            reason = parsers.ret_gone(str(exc))
+            if reason:
+                repo.item_status_update(item_id, gone_reason=reason, source="auto")
+                BUS.emit("info", f"{reason}：{title[:24] or item_id}", item=item_id)
+            else:
+                BUS.emit("info", f"在售复核没拿到结果 {item_id}：{str(exc)[:90]}", item=item_id)
+            return reason
+        except Exception as exc:  # noqa: BLE001
+            BUS.emit("warn", f"在售复核失败 {item_id}：{exc}")
+            return ""
+
+        if detail is None:
+            reason = parsers.ret_gone(ret)
+            if reason:
+                repo.item_status_update(item_id, gone_reason=reason, source="auto")
+                BUS.emit("info", f"{reason}：{title[:24] or item_id}", item=item_id)
+                return reason
+            BUS.emit("info", f"在售状态暂无法判定 {item_id}：{(ret or '页面没有返回详情')[:90]}",
+                     item=item_id)
+            return ""
+
+        reason = parsers.detail_gone(detail)
+        if reason:
+            repo.item_status_update(item_id, status=detail.status, gone_reason=reason, source="auto")
+            BUS.emit("info", f"{reason}：{title[:24] or item_id}", item=item_id)
+            return reason
+        # 还在售：记下复核时间；如果是之前自动误判的，顺手恢复
+        repo.item_status_update(item_id, status=detail.status)
+        return ""
+
+    async def recheck_status(self, limit: int = 15) -> dict:
+        """手动复核：给商品库一个「马上清理已售」的入口，不用等下一轮慢慢跑。"""
+        init_db()
+        if self._sweeping:
+            return {"skipped": True, "reason": "running"}
+        if self._running:
+            return {"skipped": True, "reason": "scanning",
+                    "error": "有一轮扫描正在跑，等它结束再复核，避免同时打网关"}
+        account = self._default_account()
+        remaining = self._cooldown_left(account)
+        if remaining > 0:
+            return {
+                "skipped": True, "reason": "cooldown",
+                "error": f"风控冷却中，还需约 {int(remaining // 60) + 1} 分钟",
+            }
+        settings = repo.settings_all()
+        ttl = max(1, int(settings.get("status_check_ttl_hours") or 12))
+        rows = repo.items_status_candidates(ttl_hours=ttl, stale_hours=1, limit=max(1, limit))
+        self._sweeping = True
+        BUS.emit("info", f"开始复核 {len(rows)} 条商品的在售状态")
+        checked = gone = 0
+        try:
+            async with self.hub.session_lock(account):
+                await self.hub.ensure_login(account)
+                api = GoofishAPI(self.hub, account)
+                for row in rows:
+                    reason = await self._probe_status(api, row["item_id"], row.get("title") or "")
+                    checked += 1
+                    if reason:
+                        gone += 1
+                try:
+                    await self.hub.save_state(account)
+                except Exception:  # noqa: BLE001
+                    pass
+        except LoginRequired as exc:
+            BUS.emit("error", f"登录态失效，复核中断：{exc}", items_changed=True)
+            return {"checked": checked, "gone": gone, "error": "login"}
+        except RiskControl as exc:
+            if _is_cooldown_notice(exc):
+                left = self._cooldown_left(account)
+                return {
+                    "checked": checked, "gone": gone, "skipped": True, "reason": "cooldown",
+                    "error": f"风控冷却中，还需约 {int(left // 60) + 1} 分钟",
+                }
+            seconds, strikes = self._risk_backoff(account, str(exc))
+            BUS.emit(
+                "error",
+                f"触发风控（第 {strikes} 次），复核中断：{exc}（已冷却 {max(1, seconds // 60)} 分钟）",
+                items_changed=True,
+            )
+            return {"checked": checked, "gone": gone, "error": "risk"}
+        except Exception as exc:  # noqa: BLE001
+            BUS.emit("error", f"复核失败：{exc}", items_changed=True)
+            return {"checked": checked, "gone": gone, "error": str(exc)}
+        finally:
+            self._sweeping = False
+            repo.recheck_add(account, checked)
+        if checked:
+            self._risk_clear(account)
+        BUS.emit("ok", f"复核完成：{checked} 条中 {gone} 条已售/下架", items_changed=True)
+        return {"checked": checked, "gone": gone}
 
     # ------------------------------------------------------------------ 通知
     async def _notify(self, watch: Watch, scored: list[dict]) -> list[dict]:
@@ -327,16 +648,29 @@ class Pipeline:
         if not targets:
             return []
 
-        await self._adjudicate_all(watch, scored, settings)
-        targets = [entry for entry in scored if entry["score"]["score"] >= watch.min_score]
-        if not targets:
-            return []
+        # AI 否决：只拦「有新鲜结论、明确 skip、置信度够高」的条目；
+        # 没复核过 / 结论过期 / 低置信度一律照推，避免自动模式关闭时全部静音。
+        gate = settings.get("llm_gate_alerts", "1") == "1"
+        llm_map = (
+            repo.scores_llm_map(watch.id, [entry["item"]["item_id"] for entry in targets])
+            if gate else {}
+        )
 
         quiet = in_quiet_hours(settings.get("quiet_hours") or "")
         sent: list[dict] = []
+        gated = 0
         for entry in targets:
             item, score = entry["item"], entry["score"]
             price = item.get("price")
+            if item.get("sold_at"):
+                continue
+            info = llm_map.get(item["item_id"]) or {}
+            if (gate and info.get("verdict") == "skip" and not info.get("stale")
+                    and (info.get("confidence") or 0) >= llm.SKIP_GATE_MIN_CONF):
+                gated += 1
+                BUS.emit("info", f"AI 判定放弃，没推送：{item.get('title', '')[:20]}",
+                         watch=watch.name, item=item["item_id"])
+                continue
             if repo.alert_exists(item["item_id"], watch.id, price):
                 continue
             title, body = format_alert(item, score)
@@ -352,6 +686,8 @@ class Pipeline:
                            ",".join(results) or "console", ok or not results, payload)
             sent.append(entry)
 
+        if gated:
+            BUS.emit("info", f"本轮 {gated} 条被 AI 判定放弃，已跳过推送", watch=watch.name)
         # 一次超过 3 条时再补一条汇总，避免刷屏
         if len([e for e in sent]) > 3 and settings.get("digest_enabled", "1") == "1" and not quiet:
             title, body = digest_text(sent)
@@ -359,10 +695,26 @@ class Pipeline:
         return sent
 
     async def _adjudicate_all(self, watch: Watch, scored: list[dict], settings: dict) -> None:
-        if not watch.use_llm or not llm.enabled(settings):
+        if not watch.id or not watch.use_llm:
             return
-        limit = int(settings.get("llm_top_n") or 6)
-        candidates = [entry for entry in scored if entry["score"]["score"] >= 60][:limit]
+        if not llm.enabled(settings):
+            return
+        # 纯手动模式（默认）：不自动花钱，等用户在详情里点「让 AI 复核」
+        if settings.get("llm_auto", "0") != "1":
+            return
+        limit = max(0, int(settings.get("llm_top_n") or 8))
+        if limit <= 0:
+            return
+        pending = repo.scores_pending_llm(watch.id, min_score=llm.MIN_SCORE, limit=limit)
+        if not pending:
+            return
+
+        memory = {entry["item"]["item_id"]: entry for entry in scored if entry.get("item")}
+        candidates: list[dict] = []
+        for row in pending:
+            entry = memory.get(row["item_id"]) or self._entry_from_score(row)
+            if entry:
+                candidates.append(entry)
         if not candidates:
             return
         BUS.emit("info", f"AI 复核 {len(candidates)} 条候选", watch=watch.name)
@@ -372,20 +724,421 @@ class Pipeline:
         async def run(entry):
             async with semaphore:
                 result = entry["result"]
+                item = entry["item"]
+                extras = self._llm_context(item, int(watch.id), settings)
+                extras["images"] = await self._llm_images(item, settings)
                 payload = await llm.adjudicate(
-                    title=entry["item"].get("title", ""),
-                    price=entry["item"].get("price"),
+                    title=item.get("title", ""),
+                    price=item.get("price"),
                     detail=entry["detail"],
                     seller=entry["seller"],
                     market=result.market or MarketStats(),
                     result=result,
                     settings=settings,
+                    **extras,
                 )
+                item_id = entry["item"]["item_id"]
                 if payload:
-                    repo.score_set_llm(entry["item"]["item_id"], watch.id, payload)
+                    repo.score_set_llm(item_id, watch.id, payload)
                     entry["score"]["llm"] = payload
+                    if item_id in memory:
+                        memory[item_id]["score"]["llm"] = payload
+                return payload
 
-        await asyncio.gather(*(run(entry) for entry in candidates), return_exceptions=True)
+        outcomes = await asyncio.gather(*(run(entry) for entry in candidates), return_exceptions=True)
+        ok = fail = 0
+        for outcome, entry in zip(outcomes, candidates):
+            item_id = entry["item"].get("item_id", "")
+            if isinstance(outcome, Exception):
+                fail += 1
+                BUS.emit("warn", f"AI 复核异常 {item_id}：{outcome}", watch=watch.name, item=item_id)
+                continue
+            if outcome and not outcome.get("error"):
+                ok += 1
+            else:
+                fail += 1
+                err = (outcome or {}).get("error") or "无返回"
+                BUS.emit("warn", f"AI 复核失败 {item_id}：{err[:160]}", watch=watch.name, item=item_id)
+        if fail:
+            BUS.emit("info", f"AI 复核完成 {ok}/{len(candidates)}，失败 {fail} 条下一轮会重试", watch=watch.name)
+
+    async def adjudicate_item(self, item_id: str, watch_id: Optional[int] = None) -> dict:
+        """手动让 AI 复核单条：只花这一次的钱，不碰其它候选。"""
+        init_db()
+        if item_id in self._adjudicating:
+            return {"error": "这条正在复核，稍等一下"}
+        item = repo.item_get(item_id)
+        if item is None:
+            return {"error": "商品不存在"}
+        settings = repo.settings_all()
+        if not llm.enabled(settings):
+            return {"error": "AI 未启用：先在设置里填好 API Key 并打开 AI 开关"}
+        row = repo.score_get(item_id, watch_id) if watch_id else repo.score_best_for_item(item_id)
+        if row is None:
+            return {"error": "这条还没有规则分，等它跑过一轮扫描再试"}
+        entry = self._entry_from_score(row)
+        if entry is None:
+            return {"error": "这条的详情数据不完整，暂时没法复核"}
+
+        self._adjudicating.add(item_id)
+        try:
+            result = entry["result"]
+            extras = self._llm_context(entry["item"], int(row["watch_id"]), settings)
+            extras["images"] = await self._llm_images(entry["item"], settings)
+            payload = await llm.adjudicate(
+                title=entry["item"].get("title", ""),
+                price=entry["item"].get("price"),
+                detail=entry["detail"],
+                seller=entry["seller"],
+                market=result.market or MarketStats(),
+                result=result,
+                settings=settings,
+                **extras,
+            )
+        finally:
+            self._adjudicating.discard(item_id)
+
+        if payload is None:
+            return {"error": "AI 没有返回结果"}
+        repo.score_set_llm(item_id, int(row["watch_id"]), payload)
+        verdict = payload.get("verdict") or payload.get("error") or "无结论"
+        BUS.emit("info", f"AI 复核：{entry['item'].get('title', '')[:24]} → {verdict}", item=item_id,
+                 items_changed=True)
+        return {"llm": payload, "watch_id": int(row["watch_id"])}
+
+    async def adjudicate_followup(self, item_id: str, text: str,
+                                  watch_id: Optional[int] = None) -> dict:
+        """把卖家的回复交给 AI，结合上一轮结论和实拍图重新判断。"""
+        init_db()
+        text = (text or "").strip()
+        if not text:
+            return {"error": "回复内容不能为空"}
+        if len(text) > 2000:
+            return {"error": "回复太长了，截到 2000 字以内再发"}
+        if item_id in self._adjudicating:
+            return {"error": "这条正在复核，稍等一下"}
+
+        item = repo.item_get(item_id)
+        if item is None:
+            return {"error": "商品不存在"}
+        settings = repo.settings_all()
+        if not llm.enabled(settings):
+            return {"error": "AI 未启用：先在设置里填好 API Key 并打开 AI 开关"}
+        row = repo.score_get(item_id, watch_id) if watch_id else repo.score_best_for_item(item_id)
+        if row is None:
+            return {"error": "这条还没有规则分，等它跑过一轮扫描再试"}
+        entry = self._entry_from_score(row)
+        if entry is None:
+            return {"error": "这条的详情数据不完整，暂时没法复核"}
+
+        target_watch = int(row["watch_id"])
+        history = repo.followups_for_item(item_id, target_watch, limit=10)
+        previous = row.get("llm") or {}
+        if previous.get("summary") or previous.get("ask_seller"):
+            # 把最初那次复核也带进上下文：卖家回复常常是在回答当时那个问题
+            history = [{"role": "ai", "text": previous.get("summary") or "", "payload": previous}, *history]
+        repo.followup_add(item_id, target_watch, "seller", text)
+
+        self._adjudicating.add(item_id)
+        try:
+            extras = self._llm_context(entry["item"], target_watch, settings)
+            extras["images"] = await self._llm_images(entry["item"], settings)
+            payload = await llm.adjudicate(
+                title=entry["item"].get("title", ""),
+                price=entry["item"].get("price"),
+                detail=entry["detail"],
+                seller=entry["seller"],
+                market=entry["result"].market or MarketStats(),
+                result=entry["result"],
+                settings=settings,
+                seller_reply=text,
+                history=history,
+                **extras,
+            )
+        finally:
+            self._adjudicating.discard(item_id)
+
+        if payload is None:
+            payload = {"error": "AI 没有返回结果", "prompt_version": llm.PROMPT_VERSION}
+        # 只有拿到有效结论才覆盖原评分；失败时保留上一份结论，对话里仍能看到错误原因
+        if payload.get("verdict"):
+            repo.score_set_llm(item_id, target_watch, payload)
+        ai_text = payload.get("summary") or payload.get("error") or "AI 没给出结论"
+        repo.followup_add(item_id, target_watch, "ai", ai_text, payload)
+        BUS.emit("info", f"AI 结合卖家回复：{entry['item'].get('title', '')[:20]} → "
+                         f"{payload.get('verdict') or payload.get('error') or '无结论'}",
+                 item=item_id, items_changed=True)
+        return {
+            "llm": payload,
+            "watch_id": target_watch,
+            "followups": repo.followups_for_item(item_id, target_watch),
+        }
+
+    async def adjudicate_batch(self, item_ids: list[str], *, limit: int = 8) -> dict:
+        """在商品库点「AI 复核本页」：只挑没结论/结论过期的，一批最多 8 条。"""
+        init_db()
+        settings = repo.settings_all()
+        if not llm.enabled(settings):
+            return {"error": "AI 未启用：先在设置里填好 API Key 并打开 AI 开关"}
+        limit = max(1, min(int(limit or 8), 12))
+        queued: list[str] = []
+        seen: set[str] = set()
+        for item_id in item_ids:
+            if not item_id or item_id in seen or item_id in self._adjudicating:
+                continue
+            seen.add(item_id)
+            item = repo.item_get(item_id)
+            if item is None or item.get("sold_at"):
+                continue
+            row = repo.score_best_for_item(item_id)
+            if row is None:
+                continue
+            if row.get("llm_verdict") and not row.get("llm_stale"):
+                continue
+            queued.append(item_id)
+            if len(queued) >= limit:
+                break
+        if not queued:
+            return {"started": False, "queued": 0, "reason": "没有需要复核的条目（只处理没结论或结论过期的）"}
+        asyncio.create_task(self._run_batch(queued, settings))
+        BUS.emit("info", f"AI 批量复核已排队：{len(queued)} 条")
+        return {"started": True, "queued": len(queued)}
+
+    async def _run_batch(self, item_ids: list[str], settings: dict) -> None:
+        ok = fail = 0
+        for item_id in item_ids:
+            if item_id in self._adjudicating:
+                continue
+            self._adjudicating.add(item_id)
+            try:
+                row = repo.score_best_for_item(item_id)
+                entry = self._entry_from_score(row) if row else None
+                if entry is None or row is None:
+                    fail += 1
+                    continue
+                watch_id = int(row["watch_id"])
+                extras = self._llm_context(entry["item"], watch_id, settings)
+                extras["images"] = await self._llm_images(entry["item"], settings)
+                payload = await llm.adjudicate(
+                    title=entry["item"].get("title", ""),
+                    price=entry["item"].get("price"),
+                    detail=entry["detail"],
+                    seller=entry["seller"],
+                    market=entry["result"].market or MarketStats(),
+                    result=entry["result"],
+                    settings=settings,
+                    **extras,
+                )
+                if payload and payload.get("verdict"):
+                    repo.score_set_llm(item_id, watch_id, payload)
+                    ok += 1
+                else:
+                    fail += 1
+                    if payload:
+                        repo.score_set_llm(item_id, watch_id, payload)
+                    BUS.emit("warn", f"AI 复核失败 {item_id}：{(payload or {}).get('error', '无结论')}",
+                             item=item_id)
+            except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整批
+                fail += 1
+                BUS.emit("warn", f"AI 复核异常 {item_id}：{exc}", item=item_id)
+            finally:
+                self._adjudicating.discard(item_id)
+            await asyncio.sleep(0.4)
+        BUS.emit("ok" if not fail else "info",
+                 f"AI 批量复核完成：{ok} 条有结论" + (f"，{fail} 条失败" if fail else ""),
+                 items_changed=ok > 0)
+
+    # ------------------------------------------------------------------ 私信（写操作）
+    async def send_message(self, item_id: str, text: str, *, request_id: str = "",
+                           watch_id: Optional[int] = None) -> dict:
+        """把一句话发给卖家。一次调用最多发一条，失败不自动重试。"""
+        init_db()
+        settings = repo.settings_all()
+        if settings.get("contact_enabled", "0") != "1":
+            return {"ok": False, "code": "disabled",
+                    "error": "发送功能未开启：先去设置里打开「允许给卖家发消息」"}
+        body = (text or "").strip()
+        max_len = max(1, int(settings.get("contact_max_len") or 500))
+        if not body:
+            return {"ok": False, "code": "empty", "error": "消息不能为空"}
+        if len(body) > max_len:
+            return {"ok": False, "code": "too_long", "error": f"消息太长了，最多 {max_len} 个字"}
+
+        rid = (request_id or "").strip()
+        if rid:
+            previous = repo.message_by_request(rid)
+            if previous:
+                ok = previous["status"] == "sent"
+                return {
+                    "ok": ok, "duplicate": True,
+                    "code": "" if ok else (previous.get("reason") or "failed"),
+                    "error": "" if ok else "这条请求之前已经处理过，没有重复发送",
+                    "message": previous,
+                }
+
+        if self._sending:
+            return {"ok": False, "code": "busy", "error": "上一条消息还在发送中，稍等一下"}
+        if self._running:
+            return {"ok": False, "code": "busy", "error": "有一轮扫描正在跑，等它结束再发"}
+
+        item = repo.item_get(item_id)
+        if item is None:
+            return {"ok": False, "code": "item_missing", "error": "商品不存在"}
+        seller_id = str(item.get("seller_id") or "").strip()
+        if not seller_id.isdigit():
+            return {"ok": False, "code": "no_seller",
+                    "error": "这条的卖家数字 ID 还没补齐（列表里是加密 ID），先让详情跑一轮再发"}
+
+        account = self._default_account()
+        remaining = self._cooldown_left(account)
+        if remaining > 0:
+            return {"ok": False, "code": "risk",
+                    "error": f"风控冷却中，还需约 {int(remaining // 60) + 1} 分钟"}
+
+        pace = max(0.5, float(settings.get("contact_pace_sec") or 4))
+        fallback = settings.get("contact_desktop_fallback", "0") == "1"
+        started = time.monotonic()
+        seller_nick = str(item.get("seller_nick") or "")
+
+        def audit(status: str, reason: str = "", result: dict | None = None,
+                  error: Optional[BaseException] = None) -> Optional[int]:
+            payload = result or {}
+            raw = {
+                "selectors": payload.get("selectors") or {},
+                "url": payload.get("url") or "",
+                "final_url": payload.get("final_url") or "",
+            }
+            if isinstance(error, ChatPageUnusable):
+                raw["probe"] = error.probe
+            if error is not None:
+                raw["error"] = f"{type(error).__name__}: {error}"
+            return repo.message_add(
+                item_id=item_id, text=body, status=status, account=account,
+                seller_id=seller_id, seller_nick=seller_nick, reason=reason,
+                chat_url=payload.get("url") or "", mode=payload.get("mode") or "",
+                waited_ms=int((time.monotonic() - started) * 1000),
+                screenshot=payload.get("screenshot") or "", raw=raw,
+                request_id=rid or None,
+            )
+
+        self._sending.add(item_id)
+        lock = self.hub.session_lock(account)
+        acquired = False
+        try:
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=8)
+                acquired = True
+            except asyncio.TimeoutError:
+                return {"ok": False, "code": "busy", "error": "浏览器正被另一个任务占用，稍后再发"}
+
+            BUS.emit("info", f"正在把话术发给「{(item.get('title') or '')[:20]}」的卖家…", item=item_id)
+            try:
+                result = await self.hub.send_chat(
+                    account, item_id, seller_id, body, mode="auto", pace_sec=pace
+                )
+            except ChatPageUnusable as exc:
+                if fallback and exc.reason == "no_input":
+                    BUS.emit("warn", "移动端会话页不可用，改用桌面窗口再试一次", item=item_id)
+                    result = await self.hub.send_chat(
+                        account, item_id, seller_id, body, mode="desktop", pace_sec=pace
+                    )
+                else:
+                    raise
+
+            if result.get("confirmed"):
+                message_id = audit("sent", result=result)
+                BUS.emit("ok", f"已发送给卖家：{(item.get('title') or '')[:20]}", item=item_id, contact=True)
+                return {"ok": True, "message_id": message_id, "mode": result.get("mode")}
+
+            # 输入框清空了但没抓到消息文本：可能已发出，绝不自动重试
+            message_id = audit("unconfirmed", "readback_failed", result=result)
+            BUS.emit("warn", f"话术可能已发出但没确认到，去闲鱼聊天里看一眼：{item_id}",
+                     item=item_id, contact=True)
+            return {
+                "ok": False, "code": "unconfirmed", "message_id": message_id,
+                "error": "消息可能已经发出去了，去闲鱼聊天里确认一下，别重复发",
+            }
+
+        except RiskControl as exc:
+            if _is_cooldown_notice(exc):
+                left = self._cooldown_left(account)
+                audit("failed", "risk", error=exc)
+                return {"ok": False, "code": "risk",
+                        "error": f"风控冷却中，还需约 {int(left // 60) + 1} 分钟"}
+            seconds, strikes = self._risk_backoff(account, str(exc))
+            audit("failed", "risk", error=exc)
+            BUS.emit("error", f"触发风控（第 {strikes} 次），已停止发送：{exc}",
+                     item=item_id, contact=True)
+            return {"ok": False, "code": "risk",
+                    "error": f"触发风控，已停止发送；冷却 {max(1, seconds // 60)} 分钟"}
+        except LoginRequired as exc:
+            account_row = repo.account_get_by_name(account)
+            if account_row:
+                repo.account_set_status(account_row["id"], "expired", str(exc))
+            audit("failed", "login", error=exc)
+            BUS.emit("error", f"登录态失效，没发出去：{exc}", item=item_id, contact=True)
+            return {"ok": False, "code": "login", "error": f"登录态失效：{exc}"}
+        except ChatPageUnusable as exc:
+            audit("failed", exc.reason, error=exc)
+            BUS.emit("warn", f"会话页用不了（{exc.reason}）：{exc}", item=item_id, contact=True)
+            return {"ok": False, "code": exc.reason, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            audit("failed", "timeout", error=exc)
+            BUS.emit("error", f"发送失败：{exc}", item=item_id, contact=True)
+            return {"ok": False, "code": "timeout", "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            if acquired:
+                lock.release()
+            self._sending.discard(item_id)
+
+    def _entry_from_score(self, row: dict) -> Optional[dict]:
+        item = repo.item_get(row["item_id"])
+        if item is None:
+            return None
+        detail = self._load_detail(item)
+        seller = None
+        seller_id = item.get("seller_id") or ""
+        cached = repo.seller_get(seller_id) if seller_id else None
+        if cached:
+            seller = _merge_seller(None, cached)
+        market = MarketStats(
+            count=int(row.get("market_count") or 0),
+            median=row.get("market_median"),
+            p25=row.get("market_p25"),
+            p75=row.get("market_p75"),
+            minimum=row.get("market_min"),
+            maximum=row.get("market_max"),
+            spec_key=row.get("spec_key") or item.get("spec_key") or "",
+            basis=row.get("market_basis") or "",
+        )
+        result = ScoreResult(
+            score=int(row["score"]),
+            verdict=row.get("verdict") or "",
+            reasons=row.get("reasons_json") or [],
+            flags=row.get("flags_json") or [],
+            breakdown=row.get("breakdown_json") or {},
+            market=market,
+            spec_key=row.get("spec_key") or item.get("spec_key") or "",
+            discount_pct=row.get("discount_pct"),
+        )
+        return {
+            "item": item,
+            "score": self._score_dict(result),
+            "detail": detail,
+            "seller": seller,
+            "result": result,
+        }
+
+
+def _hours_since(stamp: Optional[str]) -> float:
+    if not stamp:
+        return 999.0
+    try:
+        seen = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return 999.0
+    return max(0.0, (datetime.now() - seen).total_seconds() / 3600)
 
 
 def _merge_seller(base: Optional[SellerInfo], cached: dict) -> SellerInfo:

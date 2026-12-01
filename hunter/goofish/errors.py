@@ -24,3 +24,12 @@ class SessionStale(GoofishError):
 
 class ApiError(GoofishError):
     """业务错误（参数不对、商品下架等），重试没有意义。"""
+
+
+class ChatPageUnusable(GoofishError):
+    """会话页打开了，但没有可用的输入框/发送按钮（选择器失效或移动端被拦）。"""
+
+    def __init__(self, message: str, *, reason: str = "no_input", probe: dict | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.probe = probe or {}

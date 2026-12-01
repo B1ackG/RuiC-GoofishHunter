@@ -1,50 +1,93 @@
-"""AI 复核：只在「值得看」以上的候选上调用，一次性问清三件事。
+"""AI 复核：默认在商品详情里手动触发，单条判断值不值得聊。
 
-1. 这商品有没有描述里没写死的坑（暗病/翻新/货不对板）；
-2. 还缺什么关键信息，需要问卖家什么；
-3. 给一个和规则分对照的结论。
+喂给模型的不是「标题 + 描述」两行字，而是商品事实、卖家画像、市场口径、
+同规格竞品明细、价格轨迹、热度和规则分；输出除结论外还有 0-100 的 ai_score，
+用于商品库的「AI 优先」排序。
 
-输出强制 JSON、失败即跳过 —— AI 是加分项，不是单点故障。
+打开「自动复核」后才会每轮挑头部候选批量跑。输出强制 JSON、字段强校验；
+AI 是加分项，不是单点故障。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+from datetime import datetime
 from typing import Any, Optional
 
 import httpx
 
 from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo
 
-PROMPT_VERSION = "hunter-adj-1"
+PROMPT_VERSION = "hunter-adj-3"
+MIN_SCORE = 60
+MAX_TOKENS = 2600
+LLM_TIMEOUT = 75
+MAX_COMPETITORS = 6
+MAX_IMAGES = 5
+MAX_DESC_CHARS = 1800
+MAX_PROMPT_CHARS = 6000
+SKIP_GATE_MIN_CONF = 0.6
+COMPETITOR_DAYS = 30
 
-SYSTEM = """你是二手数码交易的老买家，擅长一眼看穿闲鱼商品描述里的坑。
-你的任务不是复述参数，而是回答：这个价格 + 这条描述 + 这个卖家，值不值得去聊。
-只输出 JSON，不要任何解释文字。"""
+SYSTEM = """你是二手数码的老买家兼议价顾问。你的任务不是复述参数，而是判断：
+这个价格 + 这条描述 + 这个卖家，值不值得去聊、该出多少钱、有什么一票否决的硬伤。
+如果用户随消息附了商品实拍图，必须核对图片与文字是否一致（外观、接口、屏幕、拆修痕迹）；
+图片看不清或没有图就直说，不要编造型号、成色或瑕疵。
+如果附了卖家回复，要判断对方是否正面回答了问题、有没有前后矛盾，并据此更新结论。
+判定口径：
+- buy：价格明显低于同规格行情，且没有硬伤，可以直接聊；
+- watch：有疑点或价格一般，值得问清楚再决定；
+- skip：存在硬伤（进水/大修/有锁/非原装/货不对板）或价格明显不划算。
+信息不足时优先 watch，不要为了凑结论给 buy。只输出 JSON，不要任何解释文字。"""
 
-USER_TEMPLATE = """请评估这条闲鱼商品，输出严格 JSON：
+USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
 {{
-  "verdict": "buy|watch|skip",
+  "verdict": "buy | watch | skip",
   "confidence": 0.0-1.0,
-  "condition": "你对实际成色的判断，一句话",
+  "ai_score": 0-100,
+  "condition": "你对实际成色的一句话判断",
+  "image_findings": ["从实拍图里看到的疑点或与描述不一致的地方；没图/没发现给空数组"],
+  "reply_analysis": "卖家回复是否可信、有没有回避问题（一句话）；没有回复就给空字符串",
   "missing_info": ["必须问卖家才能确认的信息"],
   "risks": ["描述或图片里可能藏着的风险"],
-  "ask_seller": "如果要私聊，第一句该问什么（一句话，具体）",
+  "ask_seller": "下一句该问什么（一句话，具体）",
   "summary": "给买家的一句话结论"
 }}
 
-商品：{title}
-标价：¥{price}
-规格：{spec}
-成色标签：{condition_label}
-拆修标签：{repair_label}
-卖家：{seller_desc}
-市场：{market_desc}
-规则打分：{score} 分（{verdict}），依据：{reasons}
+【商品】
+标题：{title}
+标价：¥{price}｜原价：{original_price}｜运费：{transport_fee}｜地区：{area}
+规格：{spec}｜成色：{condition_label}｜拆修：{repair_label}｜版本：{version_label}
+发布：{publish_text}
 
-描述：
-{desc}
+【卖家】
+{seller_block}
+
+【市场口径】
+{market_block}
+
+【同规格竞品】（近 {comp_days} 天在售，最多 {comp_n} 条，按价格从低到高；样本少于 4 条时不要据此改判）
+{competitor_block}
+
+【价格轨迹】
+{track_block}
+
+【热度】
+{heat_block}
+
+【规则分】
+{score_block}
+
+【实拍图】
+{image_block}
+
+【描述】
+{desc_block}
+
+【卖家回复】
+{reply_block}
 """
 
 
@@ -62,29 +105,327 @@ def enabled(settings: dict[str, str]) -> bool:
     return settings.get("llm_enabled", "1") == "1" and bool(_api_key(settings))
 
 
-def _seller_desc(seller: Optional[SellerInfo]) -> str:
-    if not seller:
+def is_official_deepseek(base_url: str) -> bool:
+    return "deepseek.com" in (base_url or "").lower()
+
+
+def _message_text(payload: dict) -> str:
+    """DeepSeek 默认开 thinking 时，答案可能在 reasoning_content 而 content 为空。"""
+    choices = payload.get("choices") or []
+    if not choices:
+        return ""
+    message = choices[0].get("message") or {}
+    for key in ("content", "reasoning_content"):
+        text = _stringify_content(message.get(key))
+        if text:
+            return text
+    return ""
+
+
+def _stringify_content(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts: list[str] = []
+        for part in value:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("text"):
+                parts.append(str(part["text"]))
+        return "".join(parts).strip()
+    return ""
+
+
+def build_request(model: str, prompt: str, base_url: str,
+                  images: Optional[list[str]] = None) -> dict[str, Any]:
+    user_content: Any = prompt
+    if images:
+        user_content = [{"type": "text", "text": prompt}]
+        user_content.extend(
+            {"type": "image_url", "image_url": {"url": url}}
+            for url in images[:MAX_IMAGES]
+        )
+    body: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": MAX_TOKENS,
+        "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": user_content},
+        ],
+    }
+    # V4 Flash 默认 thinking=high，700 token 会被推理占满，content 经常是空的。
+    if is_official_deepseek(base_url):
+        body["thinking"] = {"type": "disabled"}
+        body["response_format"] = {"type": "json_object"}
+    return body
+
+
+# --------------------------------------------------------------------------- 分块渲染
+def _money(value: Any) -> str:
+    try:
+        return f"{float(value):,.0f}"
+    except (TypeError, ValueError):
         return "未知"
-    bits = [seller.nick or "匿名"]
+
+
+def _days_since(value: Any) -> Optional[int]:
+    if not value:
+        return None
+    try:
+        return max(0, (datetime.now() - datetime.fromisoformat(str(value))).days)
+    except (TypeError, ValueError):
+        return None
+
+
+def _seller_block(seller: Optional[SellerInfo]) -> str:
+    if not seller:
+        return "未知（没有抓到卖家画像）"
+    parts = [seller.nick or "匿名"]
     if seller.credit_text:
-        bits.append(seller.credit_text)
+        parts.append(seller.credit_text)
+    elif seller.credit_level is not None:
+        parts.append(f"信用等级 {seller.credit_level}")
     if seller.reg_days is not None:
-        bits.append(f"注册 {seller.reg_days / 365:.1f} 年")
+        parts.append(f"注册 {seller.reg_days / 365:.1f} 年")
     if seller.item_count is not None:
-        bits.append(f"在售 {seller.item_count} 件")
+        parts.append(f"在售 {seller.item_count} 件")
+    if seller.sold_count is not None:
+        parts.append(f"已售 {seller.sold_count} 件")
     if seller.reply_ratio is not None:
-        bits.append(f"24h 回复率 {seller.reply_ratio:.0f}%")
+        parts.append(f"24h 回复率 {seller.reply_ratio:.0f}%")
+    if seller.good_ratio is not None:
+        rated = f"（{seller.rate_total} 条评价）" if seller.rate_total else ""
+        parts.append(f"好评率 {seller.good_ratio:.0f}%{rated}")
     if seller.zhima:
-        bits.append("芝麻认证")
-    return "、".join(bits)
+        parts.append("芝麻认证")
+    if seller.real_name:
+        parts.append("实人认证")
+    if seller.city:
+        parts.append(seller.city)
+    line = "、".join(parts)
+    if seller.tags:
+        line += "\n标签：" + "、".join(seller.tags[:4])
+    return line
 
 
 def _market_desc(market: MarketStats) -> str:
     if not market.ready:
         return market.basis or "样本不足"
+    # 手动复核是从 scores 表反推 MarketStats，历史数据可能没有 p75
+    parts = [market.basis] if market.basis else []
+    parts.append(f"中位 ¥{market.median:,.0f}")
+    if market.p25 is not None and market.p75 is not None:
+        parts.append(f"四分位 ¥{market.p25:,.0f}–¥{market.p75:,.0f}")
+    return "，".join(parts)
+
+
+def _market_block(market: MarketStats, price: Optional[float]) -> str:
+    lines = [_market_desc(market)]
+    if market.count:
+        lines.append(f"有效样本 {market.count} 个")
+    if market.minimum is not None and market.maximum is not None:
+        lines.append(f"区间 ¥{market.minimum:,.0f}–¥{market.maximum:,.0f}")
+    if price and market.p25:
+        diff = (market.p25 - price) / market.p25 * 100
+        trend = "低" if diff >= 0 else "高"
+        lines.append(f"现价较下四分位{trend} {abs(diff):.1f}%")
+    elif price and market.median:
+        diff = (market.median - price) / market.median * 100
+        trend = "低" if diff >= 0 else "高"
+        lines.append(f"现价较中位{trend} {abs(diff):.1f}%")
+    return "｜".join(lines)
+
+
+def _competitor_block(competitors: Optional[list[dict]], limit: int) -> str:
+    rows = [row for row in (competitors or []) if row.get("price")][: max(0, limit)]
+    if not rows:
+        return "无同规格竞品，别拿它当基准。"
+    lines: list[str] = []
+    for row in rows:
+        labels = row.get("labels") or row.get("labels_json") or {}
+        if not isinstance(labels, dict):
+            labels = {}
+        bits = [f"¥{_money(row.get('price'))}"]
+        spec = row.get("spec_key") or ""
+        if spec:
+            bits.append(spec)
+        if labels.get("成色"):
+            bits.append(str(labels["成色"]))
+        if labels.get("拆修和功能"):
+            bits.append(str(labels["拆修和功能"]))
+        if row.get("want_cnt") is not None:
+            bits.append(f"想要 {row['want_cnt']}")
+        days = _days_since(row.get("publish_at"))
+        if days is not None:
+            bits.append(f"{days} 天前发布")
+        if row.get("seller_nick"):
+            bits.append(str(row["seller_nick"]))
+        title = str(row.get("title") or "").strip()
+        if title:
+            bits.append(title[:18])
+        lines.append("- " + " · ".join(bits))
+    return "\n".join(lines)
+
+
+def _track_block(track: Optional[dict], max_points: Optional[int] = None) -> str:
+    if not track or not track.get("samples"):
+        return "还没有价格轨迹（只见过一次或没有历史快照）。"
+    points = track.get("points") or []
+    if max_points:
+        points = points[:max_points]
+    parts = [
+        f"样本 {track['samples']} 次",
+        f"首价 ¥{_money(track.get('first_price'))} → 现价 ¥{_money(track.get('current_price'))}",
+    ]
+    if track.get("min_price") is not None and track.get("max_price") is not None:
+        parts.append(f"最低 ¥{_money(track['min_price'])} / 最高 ¥{_money(track['max_price'])}")
+    if track.get("drop_count"):
+        parts.append(f"降价 {track['drop_count']} 次")
+    if track.get("rise_count"):
+        parts.append(f"涨价 {track['rise_count']} 次")
+    if track.get("list_days") is not None:
+        parts.append(f"在售 {track['list_days']} 天")
+    if track.get("want_from") is not None and track.get("want_to") is not None:
+        parts.append(f"想要 {track['want_from']}→{track['want_to']}")
+    line = "｜".join(parts)
+    if points:
+        trail = " › ".join(f"{point.get('day', '')} ¥{_money(point.get('price'))}" for point in points)
+        line += f"\n采样：{trail}"
+    return line
+
+
+def _heat_block(item: Optional[dict]) -> str:
+    if not item:
+        return "未知"
+    parts: list[str] = []
+    if item.get("browse_cnt") is not None:
+        parts.append(f"浏览 {item['browse_cnt']}")
+    if item.get("collect_cnt") is not None:
+        parts.append(f"收藏 {item['collect_cnt']}")
+    if item.get("want_cnt") is not None:
+        parts.append(f"想要 {item['want_cnt']}")
+    browse, want = item.get("browse_cnt"), item.get("want_cnt")
+    if browse and want:
+        parts.append(f"想要/浏览 {want / browse * 100:.1f}%")
+    return " · ".join(parts) or "未知"
+
+
+def _as_json(value: Any, fallback: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return fallback
+    return value if value is not None else fallback
+
+
+def _score_block(result: ScoreResult) -> str:
+    parts = [f"规则分 {result.score}（{result.verdict}）"]
+    breakdown = _as_json(result.breakdown, {})
+    reasons = _as_json(result.reasons, [])
+    flags = _as_json(result.flags, [])
+    if isinstance(breakdown, dict) and breakdown:
+        top = sorted(breakdown.items(), key=lambda pair: abs(float(pair[1])), reverse=True)[:4]
+        parts.append("构成：" + "、".join(f"{label} {value:+.1f}" for label, value in top))
+    if isinstance(reasons, list) and reasons:
+        parts.append("依据：" + "；".join(str(reason) for reason in reasons[:6]))
+    if isinstance(flags, list) and flags:
+        parts.append("标记：" + "、".join(str(flag) for flag in flags[:6]))
+    parts.append("规则分不含描述语义，请结合上面的证据自行加权")
+    return "\n".join(parts)
+
+
+def _desc_block(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    if not text:
+        return "（无描述）"
+    if len(text) <= limit:
+        return text
+    head = int(limit * 2 / 3)
+    tail = max(0, limit - head)
+    return f"{text[:head]}\n……\n{text[-tail:]}" if tail else text[:head]
+
+
+def _image_block(count: int) -> str:
+    if count <= 0:
+        return "没有可用实拍图（只能依据文字判断，不要把图片里可能有的细节当成已知）。"
     return (
-        f"{market.basis}，中位 ¥{market.median:,.0f}，"
-        f"四分位 ¥{market.p25:,.0f}–¥{market.p75:,.0f}"
+        f"共 {count} 张实拍图已随本条消息附上。逐张核对：外观磕碰/划痕、屏幕与边框、"
+        "接口和标签、拆修痕迹、是否与描述一致；看不清的写进 missing_info，不要猜。"
+    )
+
+
+def _reply_block(seller_reply: str, history: Optional[list[dict]]) -> str:
+    lines: list[str] = []
+    for entry in (history or [])[-8:]:
+        role = entry.get("role")
+        text = str(entry.get("text") or "").strip()
+        if role == "seller" and text:
+            lines.append(f"卖家：{text[:300]}")
+        elif role == "ai":
+            payload = entry.get("payload") or {}
+            summary = str(payload.get("summary") or text or "").strip()
+            question = str(payload.get("ask_seller") or "").strip()
+            if summary or question:
+                line = f"你上一轮：{summary[:200]}" if summary else "你上一轮："
+                if question:
+                    line += f"（当时建议问：{question[:100]}）"
+                lines.append(line)
+    if seller_reply:
+        lines.append(f"卖家（新回复）：{seller_reply[:800]}")
+    if not lines:
+        return "（还没问过卖家；如果需要，在 ask_seller 里给出第一句）"
+    return "\n".join(lines)
+
+
+def _render(
+    *,
+    title: str,
+    price: Optional[float],
+    original_price: Optional[float],
+    transport_fee: Optional[float],
+    area: str,
+    spec: str,
+    condition_label: str,
+    repair_label: str,
+    version_label: str,
+    publish_text: str,
+    seller_block: str,
+    market_block: str,
+    competitor_block: str,
+    comp_n: int,
+    track_block: str,
+    heat_block: str,
+    score_block: str,
+    image_block: str,
+    desc_block: str,
+    reply_block: str,
+) -> str:
+    return USER_TEMPLATE.format(
+        title=title,
+        price=_money(price),
+        original_price=_money(original_price) if original_price else "未知",
+        transport_fee="包邮" if transport_fee == 0 else (
+            f"¥{_money(transport_fee)}" if transport_fee else "未知"
+        ),
+        area=area or "未知",
+        spec=spec or "未知",
+        condition_label=condition_label or "未标注",
+        repair_label=repair_label or "未标注",
+        version_label=version_label or "未标注",
+        publish_text=publish_text,
+        seller_block=seller_block,
+        market_block=market_block,
+        competitor_block=competitor_block,
+        comp_days=COMPETITOR_DAYS,
+        comp_n=comp_n,
+        track_block=track_block,
+        heat_block=heat_block,
+        score_block=score_block,
+        image_block=image_block,
+        desc_block=desc_block,
+        reply_block=reply_block,
     )
 
 
@@ -96,21 +437,69 @@ def build_prompt(
     seller: Optional[SellerInfo],
     market: MarketStats,
     result: ScoreResult,
+    item: Optional[dict] = None,
+    track: Optional[dict] = None,
+    competitors: Optional[list[dict]] = None,
+    competitor_limit: int = MAX_COMPETITORS,
+    images: Optional[list[str]] = None,
+    seller_reply: str = "",
+    history: Optional[list[dict]] = None,
 ) -> str:
     labels = detail.labels if detail else {}
-    return USER_TEMPLATE.format(
-        title=title,
-        price=f"{price:,.0f}" if price else "未知",
-        spec=detail.spec if detail else "",
-        condition_label=labels.get("成色") or "未标注",
-        repair_label=labels.get("拆修和功能") or "未标注",
-        seller_desc=_seller_desc(seller),
-        market_desc=_market_desc(market),
-        score=result.score,
-        verdict=result.verdict,
-        reasons="；".join(result.reasons[:6]),
-        desc=(detail.desc if detail else "")[:1200] or "（无描述）",
+    item = item or {}
+    desc_text = (detail.desc if detail else "") or item.get("desc") or ""
+    publish_at = item.get("publish_at") or (detail.publish_at if detail else None)
+    days = _days_since(publish_at)
+    publish_text = (
+        f"{days} 天前发布（{str(publish_at)[5:16].replace('T', ' ')}）"
+        if days is not None and publish_at else "未知"
     )
+    render_args = dict(
+        title=(title or item.get("title") or "")[:60],
+        price=price if price is not None else item.get("price"),
+        original_price=item.get("original_price") or (detail.original_price if detail else None),
+        transport_fee=item.get("transport_fee") if item.get("transport_fee") is not None else (
+            detail.transport_fee if detail else None
+        ),
+        area=item.get("area") or (detail.area if detail else "") or "",
+        spec=(detail.spec if detail else "") or item.get("spec_key") or "",
+        condition_label=labels.get("成色") or "",
+        repair_label=labels.get("拆修和功能") or "",
+        version_label=labels.get("版本") or "",
+        publish_text=publish_text,
+        seller_block=_seller_block(seller),
+        market_block=_market_block(market, price),
+        comp_n=min(len(competitors or []), max(0, competitor_limit)),
+        heat_block=_heat_block(item),
+        score_block=_score_block(result),
+        image_block=_image_block(min(len(images or []), MAX_IMAGES)),
+        reply_block=_reply_block(seller_reply, history),
+    )
+
+    def render(comp_block: str, track_block: Optional[dict], desc_limit: int) -> str:
+        return _render(
+            **render_args,
+            competitor_block=comp_block,
+            track_block=_track_block(track_block),
+            desc_block=_desc_block(desc_text, desc_limit),
+        )
+
+    # 预算不够时的裁剪顺序：竞品 → 描述 → 轨迹 → 硬截断
+    competitor_block = _competitor_block(competitors, competitor_limit)
+    prompt = render(competitor_block, track, MAX_DESC_CHARS)
+    if len(prompt) > MAX_PROMPT_CHARS and competitors:
+        competitor_block = _competitor_block(competitors, 2)
+        prompt = render(competitor_block, track, MAX_DESC_CHARS)
+    if len(prompt) > MAX_PROMPT_CHARS:
+        competitor_block = "（竞品过多，已省略）"
+        prompt = render(competitor_block, track, MAX_DESC_CHARS)
+    if len(prompt) > MAX_PROMPT_CHARS:
+        prompt = render(competitor_block, track, 800)
+    if len(prompt) > MAX_PROMPT_CHARS:
+        prompt = _render(**render_args, competitor_block=competitor_block,
+                         track_block=_track_block(track, max_points=4),
+                         desc_block=_desc_block(desc_text, 800))
+    return prompt[:MAX_PROMPT_CHARS]
 
 
 def parse_json(text: str) -> Optional[dict]:
@@ -128,6 +517,62 @@ def parse_json(text: str) -> Optional[dict]:
     return None
 
 
+# --------------------------------------------------------------------------- 输出强校验
+_VERDICT_SYNONYMS = {
+    "buy": "buy", "买": "buy", "值得买": "buy", "值得": "buy", "推荐": "buy",
+    "watch": "watch", "观察": "watch", "再观察": "watch", "观望": "watch", "再看看": "watch",
+    "skip": "skip", "放弃": "skip", "不买": "skip", "跳过": "skip",
+}
+_LIST_FIELDS = ("missing_info", "risks", "image_findings")
+_TEXT_FIELDS = ("condition", "ask_seller", "summary", "reply_analysis")
+
+
+def _clamp(value: Any, low: float, high: float, cast=float) -> Optional[float]:
+    try:
+        number = cast(value)
+    except (TypeError, ValueError):
+        return None
+    return max(low, min(high, number))
+
+
+def normalize_payload(parsed: dict, *, model: str) -> dict:
+    """把模型的自由输出收敛成前端和决策层能直接用的结构。"""
+    payload = dict(parsed)
+    raw_verdict = str(payload.get("verdict") or "").strip()
+    verdict = _VERDICT_SYNONYMS.get(raw_verdict.lower()) or _VERDICT_SYNONYMS.get(raw_verdict, "")
+    if not verdict:
+        payload["verdict"] = ""
+        payload["invalid_verdict"] = raw_verdict
+        payload["error"] = f"模型返回的 verdict 不在枚举内: {raw_verdict or '空'}"
+    else:
+        payload["verdict"] = verdict
+    payload["confidence"] = _clamp(payload.get("confidence"), 0.0, 1.0) or 0.0
+    payload["ai_score"] = _clamp(payload.get("ai_score"), 0, 100, cast=int)
+    for key in _LIST_FIELDS:
+        values = payload.get(key)
+        if not isinstance(values, list):
+            payload[key] = []
+            continue
+        seen: list[str] = []
+        for value in values:
+            text = str(value).strip()[:120]
+            if text and text not in seen:
+                seen.append(text)
+        payload[key] = seen[:8]
+    for key in _TEXT_FIELDS:
+        if payload.get(key) is not None:
+            payload[key] = str(payload[key]).strip()[:300]
+    payload["prompt_version"] = PROMPT_VERSION
+    payload["model"] = model
+    return payload
+
+
+async def _post(client: httpx.AsyncClient, url: str, body: dict, headers: dict) -> dict:
+    response = await client.post(url, json=body, headers=headers)
+    response.raise_for_status()
+    return response.json()
+
+
 async def adjudicate(
     *,
     title: str,
@@ -137,44 +582,73 @@ async def adjudicate(
     market: MarketStats,
     result: ScoreResult,
     settings: dict[str, str],
+    item: Optional[dict] = None,
+    track: Optional[dict] = None,
+    competitors: Optional[list[dict]] = None,
+    images: Optional[list[str]] = None,
+    seller_reply: str = "",
+    history: Optional[list[dict]] = None,
 ) -> Optional[dict[str, Any]]:
     if not enabled(settings):
         return None
     base_url = (settings.get("llm_base_url") or "https://api.deepseek.com").rstrip("/")
     model = settings.get("llm_model") or "deepseek-flash"
-    prompt = build_prompt(
-        title=title, price=price, detail=detail, seller=seller, market=market, result=result
-    )
-    body = {
-        "model": model,
-        "temperature": 0.2,
-        "max_tokens": 700,
-        "messages": [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": prompt},
-        ],
-    }
     headers = {
         "Authorization": f"Bearer {_api_key(settings)}",
         "Content-Type": "application/json",
     }
     try:
-        async with httpx.AsyncClient(timeout=45) as client:
-            response = await client.post(
-                f"{base_url}/chat/completions", json=body, headers=headers
-            )
-            response.raise_for_status()
-            payload = response.json()
-        content = payload["choices"][0]["message"]["content"]
+        prompt = build_prompt(
+            title=title, price=price, detail=detail, seller=seller, market=market, result=result,
+            item=item, track=track, competitors=competitors,
+            competitor_limit=max(1, min(int(settings.get("llm_competitor_n") or MAX_COMPETITORS), 8)),
+            images=images, seller_reply=seller_reply, history=history,
+        )
+        sent_images = min(len(images or []), MAX_IMAGES)
+        body = build_request(model, prompt, base_url, images=images)
+        url = f"{base_url}/chat/completions"
+        vision_fallback = ""
+        async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+            try:
+                payload = await _post(client, url, body, headers)
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if images and status in (400, 413, 415, 422):
+                    # 模型/网关不支持图片：退回纯文本再问一次，不让整条复核失败
+                    vision_fallback = f"HTTP {status}: {(exc.response.text or '')[:160]}"
+                    sent_images = 0
+                    body = build_request(model, prompt, base_url, images=None)
+                    payload = await _post(client, url, body, headers)
+                elif status == 429 or status >= 500:
+                    await asyncio.sleep(0.6)
+                    payload = await _post(client, url, body, headers)
+                else:
+                    raise
+            except (httpx.TimeoutException, httpx.ConnectError):
+                await asyncio.sleep(0.6)
+                payload = await _post(client, url, body, headers)
+        content = _message_text(payload)
         parsed = parse_json(content)
         if not parsed:
-            return None
-        parsed["prompt_version"] = PROMPT_VERSION
-        parsed["model"] = model
-        parsed["confidence"] = float(parsed.get("confidence") or 0)
-        for key in ("missing_info", "risks"):
-            if not isinstance(parsed.get(key), list):
-                parsed[key] = []
-        return parsed
+            return {
+                "error": "模型没返回合法 JSON",
+                "prompt_version": PROMPT_VERSION,
+                "model": model,
+                "images_used": sent_images,
+                "raw": content[:300],
+            }
+        normalized = normalize_payload(parsed, model=model)
+        normalized["images_used"] = sent_images
+        if vision_fallback:
+            normalized["vision_fallback"] = True
+            normalized["vision_error"] = vision_fallback
+        return normalized
+    except httpx.HTTPStatusError as exc:
+        detail_text = (exc.response.text or "")[:300]
+        return {
+            "error": f"HTTP {exc.response.status_code}: {detail_text}",
+            "prompt_version": PROMPT_VERSION,
+            "model": model,
+        }
     except Exception as exc:  # noqa: BLE001 - AI 失败不应该打断采集
-        return {"error": f"{type(exc).__name__}: {exc}", "prompt_version": PROMPT_VERSION}
+        return {"error": f"{type(exc).__name__}: {exc}", "prompt_version": PROMPT_VERSION, "model": model}

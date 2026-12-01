@@ -6,8 +6,6 @@ from typing import Optional
 from hunter.goofish import parsers
 from hunter.goofish.query import SearchQuery
 from hunter.goofish.session import (
-    DETAIL_API,
-    SEARCH_API,
     SELLER_HEAD_API,
     BrowserHub,
 )
@@ -34,9 +32,21 @@ class GoofishAPI:
     async def detail(self, item_id: str) -> Optional[ItemDetail]:
         payload = await self.hub.page_detail(self.account, str(item_id))
         if payload is None:
-            # 页面偶尔没发出详情请求时，退回页面内直调
-            payload = await self.hub.call(self.account, DETAIL_API, {"itemId": str(item_id)})
+            # 页面没发出详情请求就当没有。直调 mtop 会稳定 TIMEOUT，
+            # 再升成风控会把整号打进冷却。
+            return None
         return parsers.parse_detail(payload)
+
+    async def detail_probe(self, item_id: str) -> tuple[Optional[ItemDetail], str]:
+        """在售状态复核：只走页面驱动，带回原始返回码。
+
+        拿不到响应就当作「这次判断不了」，下一轮再说。
+        """
+        payload = await self.hub.page_detail(self.account, str(item_id), wait_ms=15_000)
+        if payload is None:
+            return None, ""
+        ret_text = " ".join(str(part) for part in (payload.get("ret") or []))
+        return parsers.parse_detail(payload), ret_text
 
     async def seller_head(self, seller_id: str) -> Optional[SellerInfo]:
         payload = await self.hub.soft_call(self.account, SELLER_HEAD_API, {"userId": str(seller_id)})

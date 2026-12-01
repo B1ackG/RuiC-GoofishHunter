@@ -46,6 +46,7 @@ const paths: Record<string, string> = {
   loader: '<path d="M12 3a9 9 0 1 1-6.36 2.64"/>',
   arrowRight: '<path d="M4 12h15"/><path d="m13 6 6 6-6 6"/>',
   dot: '<circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/>',
+  send: '<path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/>',
 }
 </script>
 

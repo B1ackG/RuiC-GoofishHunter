@@ -57,3 +57,41 @@ def test_as_float_handles_wan_and_currency():
     assert parsers.as_float("¥2,498") == 2498
     assert parsers.as_float("1.2万") == 12000
     assert parsers.as_float("暂无") is None
+
+
+def test_detail_gone_from_status(fixtures_dir):
+    payload = _load(fixtures_dir, "detail_item.json")
+    online = parsers.parse_detail(payload)
+    assert parsers.detail_gone(online) == ""
+
+    sold = parsers.parse_detail(payload)
+    sold.status = "已售出"
+    assert parsers.detail_gone(sold) == "已售出"
+
+    sold.status = "卖掉了"
+    assert parsers.detail_gone(sold) == "已售出"
+
+    sold.status = "已售罄"
+    assert parsers.detail_gone(sold) == "已售出"
+
+    online.status = "不卖了"
+    assert parsers.detail_gone(online) == ""
+
+    online.status = "未卖出"
+    assert parsers.detail_gone(online) == ""
+
+    offline = parsers.parse_detail(payload)
+    offline.status = "已下架"
+    assert parsers.detail_gone(offline) == "已下架"
+
+    unknown = parsers.parse_detail(payload)
+    unknown.status = "审核中"
+    assert parsers.detail_gone(unknown) == ""
+
+
+def test_ret_gone_reads_business_errors():
+    assert parsers.ret_gone("FAIL_BIZ_ITEM_NOT_FOUND::宝贝不存在") == "已下架"
+    assert parsers.ret_gone("FAIL_BIZ_ITEM_OFFLINE::已下架") == "已下架"
+    assert parsers.ret_gone("FAIL_BIZ_ITEM_SOLD::卖掉了") == "已售出"
+    assert parsers.ret_gone("FAIL_SYS_TRAFFIC_LIMIT::被挤爆了") == ""
+    assert parsers.ret_gone("SUCCESS::调用成功") == ""

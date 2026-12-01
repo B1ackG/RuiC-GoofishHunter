@@ -244,6 +244,65 @@ def parse_detail(payload: dict) -> Optional[ItemDetail]:
     )
 
 
+# --------------------------------------------------------------------------- 在售状态
+# 详情里的 itemStatusStr 常见值是「在线」；卖掉或下架后会变成「已售出」「已下架」之类。
+ONLINE_STATUS = {"在线", "在售", "出售中"}
+
+_GONE_STATUS_MARKERS = (
+    "已售", "售出", "已卖出", "卖掉", "卖掉了", "已卖",
+    "售罄", "已下架", "下架", "已删除", "删除",
+    "不存在", "已成交", "交易完成", "交易成功", "已失效",
+)
+_GONE_RET_MARKERS = (
+    "ITEM_NOT_FOUND", "ITEM_NOT_EXIST", "ITEM_NOTEXIST", "ITEM_OFFLINE",
+    "OFF_SHELF", "OFFSHELF", "ITEM_INVALID", "ITEM_DELETED",
+)
+_SOLD_RET_MARKERS = ("ITEM_SOLD", "SOLD_OUT")
+
+
+def status_gone(status_text: str) -> str:
+    """把商品状态文案归一成「已售出 / 已下架」，在售或认不出来时返回空串。"""
+    text = str(status_text or "").strip()
+    if not text or text in ONLINE_STATUS:
+        return ""
+    if not any(marker in text for marker in _GONE_STATUS_MARKERS):
+        return ""
+    if any(marker in text for marker in ("售", "成交", "交易完成", "交易成功", "卖")):
+        return "已售出"
+    return "已下架"
+
+
+def detail_gone(detail: Optional[ItemDetail]) -> str:
+    """详情判定商品是否已不在售；空串表示在售或判断不了（不轻易下结论）。"""
+    if detail is None:
+        return ""
+    reason = status_gone(detail.status)
+    if reason:
+        return reason
+    if not (detail.status or "").strip() and detail.quantity == 0:
+        return "已售出"
+    return ""
+
+
+def ret_gone(ret_text: str) -> str:
+    """接口返回码里带「商品不存在 / 已下架 / 已售罄」时，也算不在售。"""
+    text = str(ret_text or "").strip()
+    if not text:
+        return ""
+    upper = text.upper()
+    sold_words = ("已售出", "已卖出", "卖掉了", "卖掉", "已卖", "已成交",
+                  "交易完成", "交易成功", "售罄")
+    if any(marker in text for marker in sold_words) or any(
+        marker in upper for marker in _SOLD_RET_MARKERS
+    ):
+        return "已售出"
+    if any(marker in upper for marker in _GONE_RET_MARKERS):
+        return "已下架"
+    if any(marker in text for marker in ("已下架", "已删除", "不存在", "已失效")):
+        return "已下架"
+    return ""
+
+
 def parse_seller_head(payload: dict) -> Optional[SellerInfo]:
     """卖家主页头部接口：补上信用等级文案、注册地、真实认证。"""
     data = dig(payload, "data", default={}) or {}

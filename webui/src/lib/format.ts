@@ -40,6 +40,14 @@ export function timeAgo(value: string | null | undefined, now = Date.now()): str
   return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
 }
 
+/** 商品库标签用的发布日期：11-23 发布（跨年补年份） */
+export function publishLabel(value: string | null | undefined, now = new Date()): string {
+  const date = toDate(value)
+  if (!date) return ''
+  const md = `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+  return date.getFullYear() === now.getFullYear() ? `${md} 发布` : `${date.getFullYear()}-${md} 发布`
+}
+
 export function countdown(target: string | null | undefined, now = Date.now()): { text: string; seconds: number } {
   const date = toDate(target)
   if (!date) return { text: '未排期', seconds: Number.POSITIVE_INFINITY }
@@ -189,6 +197,12 @@ export function feedbackLabel(value: FeedbackValue | null | undefined): string {
   )[value ?? ''] ?? '未标记'
 }
 
+/** 已售/下架徽标文案：sold_at 非空就是不在售，reason 由后端归一成「已售出 / 已下架」。 */
+export function soldLabel(item: Pick<ItemRow, 'sold_at' | 'sold_reason'>): string {
+  if (!item.sold_at) return ''
+  return item.sold_reason || '已售'
+}
+
 /** 正负旗标：风险词用朱砂，利好词用玉色，其余用次墨。 */
 export function flagTone(flag: string): 'red' | 'jade' | 'muted' {
   if (/(拆|修|换|进水|暗病|划痕|磕|漏|翻新|非原|保|坏|缺|裂|弯)/.test(flag)) return 'red'
@@ -230,7 +244,17 @@ export function tagsOf(item: ItemRow): string[] {
   return tagChipsOf(item, 2)
 }
 
-/** 「相对中位价」横条用的比例。 */
+/** 捡漏比较基准：优先下四分位，旧数据没有 p25 时退回中位价。 */
+export function dealRef(
+  p25: number | null | undefined,
+  median: number | null | undefined,
+): number | null {
+  if (p25 != null && p25 > 0) return p25
+  if (median != null && median > 0) return median
+  return null
+}
+
+/** 「相对下四分位」横条用的比例。 */
 export function medianGeometry(price: number | null | undefined, median: number | null | undefined): {
   pricePct: number
   medianPct: number
@@ -251,7 +275,7 @@ export function medianGeometry(price: number | null | undefined, median: number 
 export function relativeText(price: number | null | undefined, median: number | null | undefined): string {
   if (price === null || price === undefined || !median) return '样本不足'
   const diff = ((median - price) / median) * 100
-  if (Math.abs(diff) < 0.5) return '与中位持平'
+  if (Math.abs(diff) < 0.5) return '与下四分位持平'
   return diff > 0 ? `低 ${diff.toFixed(1)}%` : `高 ${Math.abs(diff).toFixed(1)}%`
 }
 
@@ -289,4 +313,30 @@ export function verdictChip(verdict: string | null | undefined): { label: string
     default:
       return { label: '未复核', tone: 'muted' }
   }
+}
+
+/** 列表/卡片上的 AI 徽标：过期结论要看得出来，不能当好结论用。 */
+export function aiBadge(
+  verdict: string | null | undefined,
+  stale?: boolean,
+): { label: string; tone: 'jade' | 'ochre' | 'red' | 'muted'; title: string } {
+  if (!verdict) {
+    return { label: 'AI 未复核', tone: 'muted', title: '这条还没让 AI 看过' }
+  }
+  const base = verdictChip(verdict)
+  if (stale) {
+    return {
+      label: `过期·${base.label}`,
+      tone: 'muted',
+      title: '价格/描述/成色/卖家信息变过，旧结论已不可靠，建议重新复核',
+    }
+  }
+  return { label: `AI ${base.label}`, tone: base.tone, title: `AI 判定：${base.label}` }
+}
+
+export function aiBadgeClass(tone: 'jade' | 'ochre' | 'red' | 'muted'): string {
+  if (tone === 'jade') return 'border-jade/50 bg-jade/10 text-jade'
+  if (tone === 'ochre') return 'border-ochre/50 bg-ochre/10 text-ochre'
+  if (tone === 'red') return 'border-red/50 bg-red/10 text-red'
+  return 'border-line bg-paper-2 text-muted'
 }

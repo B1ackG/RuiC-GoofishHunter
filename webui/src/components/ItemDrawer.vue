@@ -1,15 +1,21 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import {
+  adjudicateItem,
+  contactItem,
+  followupItem,
   getItem,
   setFeedback,
+  setItemSold,
   type FeedbackValue,
   type ItemDetailPayload,
   type ItemRow,
+  type MessageRecord,
 } from '../api'
 import { useAsyncData } from '../lib/useAsync'
 import { toast } from '../lib/toast'
 import {
+  dealRef,
   flagTone,
   fmtMoney,
   fmtNumber,
@@ -17,6 +23,7 @@ import {
   fmtStamp,
   fmtYears,
   scoreTone,
+  soldLabel,
   timeAgo,
   toneText,
   verdictChip,
@@ -35,11 +42,14 @@ const props = defineProps<{
   open: boolean
   itemId: string | null
   initial?: ItemRow | null
+  watchId?: number | null
 }>()
 
 const emit = defineEmits<{
   (event: 'close'): void
   (event: 'updated', payload: { itemId: string; feedback: FeedbackValue }): void
+  (event: 'sold', payload: { itemId: string; sold: boolean }): void
+  (event: 'reviewed'): void
 }>()
 
 const {
@@ -50,28 +60,47 @@ const {
 } = useAsyncData<ItemDetailPayload>(async () => {
   const id = props.itemId
   if (!id) throw new Error('缺少商品 id')
-  return getItem(id)
+  return getItem(id, props.watchId ?? undefined)
 }, { immediate: false })
 
 watch(
-  [() => props.open, () => props.itemId],
+  [() => props.open, () => props.itemId, () => props.watchId],
   ([open, id]) => {
-    if (open && id) void reloadDetail()
+    if (!open || !id) return
+    // 先清掉旧详情：否则切换商品/关注时，加载期间会短暂显示上一条的数据
+    detailData.value = null
+    void reloadDetail()
   },
 )
 
-const item = computed<ItemRow | null>(() => detailData.value?.item ?? props.initial ?? null)
-const bestScore = computed(() => detailData.value?.scores[0] ?? null)
-const score = computed(() => bestScore.value?.score ?? props.initial?.score ?? null)
-const verdict = computed(() => bestScore.value?.verdict ?? props.initial?.verdict ?? null)
-const reasons = computed(() => bestScore.value?.reasons_json ?? props.initial?.reasons_json ?? [])
-const flags = computed(() => bestScore.value?.flags_json ?? props.initial?.flags_json ?? [])
-const breakdown = computed(() => bestScore.value?.breakdown_json ?? props.initial?.breakdown_json ?? {})
-const llm = computed(() => bestScore.value?.llm ?? props.initial?.llm ?? null)
-const median = computed(() => bestScore.value?.market_median ?? props.initial?.market_median ?? null)
-const discount = computed(() => bestScore.value?.discount_pct ?? props.initial?.discount_pct ?? null)
+const initialRow = computed<ItemRow | null>(() =>
+  props.initial && props.initial.item_id === props.itemId ? props.initial : null,
+)
+const item = computed<ItemRow | null>(() => {
+  const detail = detailData.value?.item
+  if (detail && detail.item_id === props.itemId) return detail
+  return initialRow.value
+})
+const bestScore = computed(() => {
+  const selected = detailData.value?.selected_score ?? null
+  if (selected) return selected
+  // 只有没指定关注时，才允许退回「最高分那条」
+  return props.watchId == null ? detailData.value?.scores[0] ?? null : null
+})
+const score = computed(() => bestScore.value?.score ?? initialRow.value?.score ?? null)
+const verdict = computed(() => bestScore.value?.verdict ?? initialRow.value?.verdict ?? null)
+const reasons = computed(() => bestScore.value?.reasons_json ?? initialRow.value?.reasons_json ?? [])
+const flags = computed(() => bestScore.value?.flags_json ?? initialRow.value?.flags_json ?? [])
+const breakdown = computed(() => bestScore.value?.breakdown_json ?? initialRow.value?.breakdown_json ?? {})
+const llm = computed(() => bestScore.value?.llm ?? initialRow.value?.llm ?? null)
+const median = computed(() => bestScore.value?.market_median ?? initialRow.value?.market_median ?? null)
+const p25 = computed(() => bestScore.value?.market_p25 ?? initialRow.value?.market_p25 ?? null)
+const dealLine = computed(() => dealRef(p25.value, median.value))
+const discount = computed(() => bestScore.value?.discount_pct ?? initialRow.value?.discount_pct ?? null)
 const seller = computed(() => detailData.value?.seller ?? null)
 const snapshots = computed(() => detailData.value?.snapshots ?? [])
+const messages = computed<MessageRecord[]>(() => detailData.value?.messages ?? [])
+const followups = computed(() => detailData.value?.followups ?? [])
 
 const images = computed(() => (item.value?.pics_json ?? []).filter(Boolean))
 const itemLink = computed(() =>
@@ -94,10 +123,20 @@ const snapshotPoints = computed<ChartPoint[]>(() =>
 )
 
 const aiVerdict = computed(() => verdictChip(llm.value?.verdict))
+const aiStale = computed(() => Boolean(bestScore.value?.llm_stale ?? initialRow.value?.llm_stale))
+const aiConflictText = computed(() => {
+  const current = llm.value?.verdict
+  const ruleScore = score.value
+  if (!current || aiStale.value || ruleScore === null) return ''
+  if (current === 'skip' && ruleScore >= 65) return `规则分 ${ruleScore}（${verdict.value || '看好'}），AI 判定放弃`
+  if (current === 'buy' && ruleScore < 50) return `规则分只有 ${ruleScore}，AI 判定值得买`
+  return ''
+})
+const aiScore = computed(() => bestScore.value?.llm_ai_score ?? llm.value?.ai_score ?? null)
 const discountLabel = computed(() => {
   const value = discount.value
   if (value === null || value === undefined) return ''
-  return value >= 0 ? `低于中位 ${value.toFixed(1)}%` : `高于中位 ${Math.abs(value).toFixed(1)}%`
+  return value >= 0 ? `低于下四分位 ${value.toFixed(1)}%` : `高于下四分位 ${Math.abs(value).toFixed(1)}%`
 })
 const chipTone: Record<string, string> = {
   jade: 'border-jade/50 text-jade',
@@ -108,8 +147,13 @@ const chipTone: Record<string, string> = {
 
 const feedback = ref<FeedbackValue>('')
 const saving = ref(false)
+const soldBusy = ref(false)
+const aiBusy = ref(false)
 const copied = ref(false)
 const linkCopied = ref(false)
+const followupDraft = ref('')
+const followupBusy = ref(false)
+const followupError = ref('')
 
 watch(
   item,
@@ -132,11 +176,77 @@ async function mark(value: Exclude<FeedbackValue, ''>): Promise<void> {
     toast.success(
       next === '' ? '已取消标记' : `已标记为${next === 'good' ? '值得聊' : next === 'bad' ? '不合适' : '已成交'}`,
     )
+    if (next === 'deal' || previous === 'deal') {
+      // 成交标记会改变在售状态：刷新抽屉和背后的列表
+      emit('sold', { itemId: current.item_id, sold: next === 'deal' })
+      await reloadDetail()
+    }
   } catch (problem) {
     feedback.value = previous
     toast.error(problem instanceof Error ? problem.message : '标记没保存上，再试一次。')
   } finally {
     saving.value = false
+  }
+}
+
+async function toggleSold(): Promise<void> {
+  const current = item.value
+  if (!current || soldBusy.value) return
+  const next = !current.sold_at
+  soldBusy.value = true
+  try {
+    await setItemSold(current.item_id, next)
+    toast.success(next ? '已标记为已售，商品库里会收起' : '已恢复为在售')
+    emit('sold', { itemId: current.item_id, sold: next })
+    await reloadDetail()
+  } catch (problem) {
+    toast.error(problem instanceof Error ? problem.message : '状态没保存上，再试一次。')
+  } finally {
+    soldBusy.value = false
+  }
+}
+
+async function runAiReview(): Promise<void> {
+  const current = item.value
+  if (!current || aiBusy.value) return
+  aiBusy.value = true
+  try {
+    const result = await adjudicateItem(
+      current.item_id,
+      props.watchId ?? bestScore.value?.watch_id ?? undefined,
+    )
+    await reloadDetail()
+    emit('reviewed')
+    if (result.llm?.error) toast.error(`AI 没跑通：${result.llm.error}`)
+    else toast.success('AI 复核完成')
+  } catch (problem) {
+    toast.error(problem instanceof Error ? problem.message : 'AI 复核失败，再试一次。')
+  } finally {
+    aiBusy.value = false
+  }
+}
+
+async function submitFollowup(): Promise<void> {
+  const current = item.value
+  const text = followupDraft.value.trim()
+  if (!current || !text || followupBusy.value) return
+  followupBusy.value = true
+  followupError.value = ''
+  try {
+    const result = await followupItem(
+      current.item_id,
+      text,
+      props.watchId ?? bestScore.value?.watch_id ?? undefined,
+    )
+    followupDraft.value = ''
+    await reloadDetail()
+    emit('reviewed')
+    if (result.llm?.error) toast.error(`AI 没跑通：${result.llm.error}`)
+    else toast.success('AI 已结合卖家回复更新判断')
+  } catch (problem) {
+    followupError.value = problem instanceof Error ? problem.message : '提交失败，再试一次。'
+  } finally {
+    followupBusy.value = false
   }
 }
 
@@ -167,6 +277,120 @@ async function copyLink(): Promise<void> {
   } catch {
     toast.error('复制失败，浏览器不允许访问剪贴板')
   }
+}
+
+// ------------------------------------------------------------------ 发给卖家（写操作）
+const CONTACT_MAX_LEN = 500
+const contactOpen = ref(false)
+const contactStep = ref<'edit' | 'confirm'>('edit')
+const contactDraft = ref('')
+const contactBusy = ref(false)
+const contactRequestId = ref('')
+const contactError = ref('')
+
+watch(
+  item,
+  () => {
+    // 换商品就收起发送面板，避免把上一条的草稿发给下一个卖家
+    contactOpen.value = false
+    contactStep.value = 'edit'
+    contactBusy.value = false
+    contactError.value = ''
+    followupDraft.value = ''
+    followupError.value = ''
+  },
+)
+
+const contactRecipient = computed(() => item.value?.seller_nick || item.value?.seller_id || '该卖家')
+const contactOverflow = computed(() => contactDraft.value.length > CONTACT_MAX_LEN)
+const recentSameText = computed(() => {
+  const text = contactDraft.value.trim()
+  if (!text) return false
+  const dayAgo = Date.now() - 24 * 3600 * 1000
+  return messages.value.some(
+    (record) =>
+      record.status === 'sent' &&
+      record.text.trim() === text &&
+      new Date(record.created_at).getTime() > dayAgo,
+  )
+})
+
+function openContact(): void {
+  if (!llm.value?.ask_seller) return
+  contactDraft.value = llm.value.ask_seller
+  contactRequestId.value = crypto.randomUUID()
+  contactStep.value = 'edit'
+  contactError.value = ''
+  contactOpen.value = true
+}
+
+function closeContact(): void {
+  if (contactBusy.value) return
+  contactOpen.value = false
+  contactStep.value = 'edit'
+  contactError.value = ''
+}
+
+function stepToConfirm(): void {
+  if (!contactDraft.value.trim() || contactOverflow.value) return
+  contactStep.value = 'confirm'
+  contactError.value = ''
+}
+
+function backToEdit(): void {
+  contactStep.value = 'edit'
+  contactError.value = ''
+}
+
+async function confirmContact(): Promise<void> {
+  const current = item.value
+  const text = contactDraft.value.trim()
+  if (!current || !text || contactBusy.value || contactOverflow.value) return
+  if (!contactRequestId.value) contactRequestId.value = crypto.randomUUID()
+  contactBusy.value = true
+  contactError.value = ''
+  try {
+    const result = await contactItem(
+      current.item_id,
+      text,
+      contactRequestId.value,
+      props.watchId ?? bestScore.value?.watch_id ?? undefined,
+    )
+    if (result.ok) {
+      toast.success(result.duplicate ? '这条刚才已经发过了，没有重复发送' : `已发送给 ${contactRecipient.value}`)
+      contactOpen.value = false
+      contactStep.value = 'edit'
+      await reloadDetail()
+    } else {
+      // unconfirmed：可能已发出，提示去闲鱼确认，别重复发
+      toast.info('消息可能已经发出去了：去闲鱼 App 里确认一下，别再点一次，以免重复打扰卖家。')
+      contactOpen.value = false
+      contactStep.value = 'edit'
+      await reloadDetail()
+    }
+  } catch (problem) {
+    const message = problem instanceof Error ? problem.message : '发送失败，再试一次。'
+    contactError.value = message
+    toast.error(message)
+    // 失败后回到编辑步，幂等键保留：用户重试还是同一次请求，不会发出两条
+    contactStep.value = 'edit'
+  } finally {
+    contactBusy.value = false
+  }
+}
+
+const contactStatusLabel: Record<string, string> = {
+  sent: '已发出',
+  unconfirmed: '未确认',
+  failed: '失败',
+  blocked: '被拦',
+}
+
+const contactStatusClass: Record<string, string> = {
+  sent: 'text-jade',
+  unconfirmed: 'text-ochre',
+  failed: 'text-red',
+  blocked: 'text-red',
 }
 
 const feedbackOptions: Array<{ value: Exclude<FeedbackValue, ''>; label: string }> = [
@@ -260,14 +484,30 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
         </div>
 
         <div class="mt-3 max-w-[320px]">
-          <MedianBar :price="item.price" :median="median" />
+          <MedianBar :price="item.price" :median="dealLine" />
         </div>
 
-        <div class="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-ink-2">
+        <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-ink-2">
           <span>想要 {{ fmtNumber(item.want_cnt, '未知') }}</span>
-          <span>状态 {{ item.status || '未知' }}</span>
+          <span
+            v-if="item.sold_at"
+            class="inline-flex items-center gap-1 rounded-full border border-ink/30 bg-ink/5 px-2 py-[2px] text-[10.5px] leading-none text-ink"
+          >
+            {{ soldLabel(item) }}
+            <template v-if="item.sold_source === 'manual'"> · 人工</template>
+          </span>
+          <span v-else>状态 {{ item.status || '未知' }}</span>
           <span v-if="item.transport_fee === 0">包邮</span>
           <span v-else-if="item.transport_fee">运费 {{ fmtMoney(item.transport_fee) }}</span>
+        </div>
+
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          <button type="button" class="btn btn-quiet btn-sm" :disabled="soldBusy" @click="toggleSold">
+            {{ soldBusy ? '保存中…' : item.sold_at ? '恢复在售' : '标记已售' }}
+          </button>
+          <span class="text-[10px] text-muted">
+            {{ item.status_checked_at ? `在售状态复核于 ${timeAgo(item.status_checked_at)}` : '还没复核过在售状态' }}
+          </span>
         </div>
       </section>
 
@@ -288,7 +528,7 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
         <div class="flex items-start justify-between gap-4">
           <div>
             <h3 class="text-[14.5px] font-semibold tracking-[-0.01em] text-ink">评分构成</h3>
-            <p class="mt-1 text-[11px] text-ink-2">规则分：低于市场价 + 成色 + 卖家可信度 - 风险</p>
+            <p class="mt-1 text-[11px] text-ink-2">规则分：低于下四分位 + 成色 + 卖家可信度 - 风险</p>
           </div>
           <ScoreMark :score="score" :verdict="verdict" size="lg" stack />
         </div>
@@ -346,8 +586,14 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
       <section class="border-b border-line px-6 py-5">
         <div class="flex items-center justify-between gap-4">
           <h3 class="text-[14.5px] font-semibold tracking-[-0.01em] text-ink">AI 复核</h3>
-          <div class="flex items-center gap-2">
-            <span v-if="llm?.model" class="num text-[10px] text-muted">{{ llm?.model }}</span>
+          <div class="flex flex-wrap items-center justify-end gap-2">
+            <button type="button" class="btn btn-quiet btn-sm" :disabled="aiBusy" @click="runAiReview">
+              <Icon name="refresh" :size="12" />
+              {{ aiBusy ? '复核中…' : llm ? '重新复核' : '让 AI 复核' }}
+            </button>
+            <span v-if="llm?.model" class="num text-[10px] text-muted">
+              {{ llm?.model }}<template v-if="llm?.prompt_version"> · {{ llm?.prompt_version }}</template>
+            </span>
             <span
               v-if="llm && !llm.error"
               class="rounded-full border px-2 py-[2px] text-[10px] leading-none"
@@ -355,7 +601,35 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
             >
               {{ aiVerdict.label }}
             </span>
+            <span v-if="aiScore !== null" class="num rounded-full border border-line px-2 py-[2px] text-[10px] leading-none text-ink-2">
+              AI {{ aiScore }}
+            </span>
+            <span
+              v-if="llm?.images_used"
+              class="rounded-full border border-line px-2 py-[2px] text-[10px] leading-none text-ink-2"
+              :title="`本次把 ${llm.images_used} 张实拍图一起发给了模型`"
+            >
+              已看 {{ llm.images_used }} 张图
+            </span>
+            <span
+              v-else-if="llm?.vision_fallback"
+              class="rounded-full border border-ochre/50 px-2 py-[2px] text-[10px] leading-none text-ochre"
+              :title="llm?.vision_error || '模型不支持图片，已退回纯文字'"
+            >
+              图片未发送
+            </span>
           </div>
+        </div>
+
+        <div v-if="aiStale" class="mt-3 rounded-[10px] border border-ochre/40 bg-ochre/5 px-3 py-2">
+          <p class="text-[11.5px] leading-relaxed text-ochre">
+            这条的 AI 结论已过期：价格、描述、成色或卖家信息变过。点右上角「重新复核」再判断，别拿旧结论做决定。
+          </p>
+        </div>
+        <div v-else-if="aiConflictText" class="mt-3 rounded-[10px] border border-line bg-paper-2 px-3 py-2">
+          <p class="text-[11.5px] leading-relaxed text-ink-2">
+            规则分与 AI 看法不一致：{{ aiConflictText }}。两边依据都在下面，看完再定。
+          </p>
         </div>
 
         <template v-if="llm && !llm.error">
@@ -364,19 +638,191 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
             成色判断：{{ llm?.condition }}
           </p>
 
+          <div
+            v-if="llm?.image_findings?.length"
+            class="mt-3 rounded-[10px] border border-ochre/40 bg-ochre/5 px-3 py-2.5"
+          >
+            <p class="text-[10.5px] tracking-[0.08em] text-ochre">图片里看到的</p>
+            <ul class="mt-1.5 space-y-1">
+              <li
+                v-for="(entry, index) in llm?.image_findings ?? []"
+                :key="index"
+                class="flex gap-2 text-[11.5px] leading-relaxed text-ink"
+              >
+                <Icon name="alert" :size="10" class="mt-[3px] shrink-0 text-ochre" />
+                <span>{{ entry }}</span>
+              </li>
+            </ul>
+          </div>
+
+          <p v-if="llm?.reply_analysis" class="mt-2.5 rounded-[10px] bg-paper px-3 py-2 text-[11.5px] leading-relaxed text-ink-2">
+            卖家回复判断：{{ llm?.reply_analysis }}
+          </p>
+
           <div v-if="llm?.ask_seller" class="mt-3 border-l-2 border-red bg-paper-2/60 px-3 py-2.5">
             <div class="flex items-start justify-between gap-2">
               <p class="text-[10.5px] tracking-[0.08em] text-muted">该问卖家什么</p>
-              <button
-                type="button"
-                class="btn btn-quiet btn-sm -mr-1 -mt-1 px-1.5"
-                @click="copyAsk(llm?.ask_seller)"
-              >
-                <Icon name="copy" :size="12" />
-                {{ copied ? '已复制' : '复制' }}
-              </button>
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  class="btn btn-quiet btn-sm -mt-1 px-1.5"
+                  @click="openContact"
+                >
+                  <Icon name="send" :size="12" />
+                  发给卖家
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-quiet btn-sm -mr-1 -mt-1 px-1.5"
+                  @click="copyAsk(llm?.ask_seller)"
+                >
+                  <Icon name="copy" :size="12" />
+                  {{ copied ? '已复制' : '复制' }}
+                </button>
+              </div>
             </div>
             <p class="mt-1 text-[12.5px] leading-relaxed text-ink">{{ llm?.ask_seller }}</p>
+
+            <div v-if="contactOpen" class="mt-3 border-t border-line pt-3">
+              <template v-if="contactStep === 'edit'">
+                <label class="text-[10.5px] tracking-[0.08em] text-muted" for="contact-draft">
+                  发给 {{ contactRecipient }}
+                </label>
+                <textarea
+                  id="contact-draft"
+                  v-model="contactDraft"
+                  rows="4"
+                  class="field mt-1.5 w-full resize-none text-[12.5px] leading-relaxed"
+                  :class="{ 'border-red': contactOverflow }"
+                  placeholder="想问卖家什么，改好再发"
+                ></textarea>
+                <div class="mt-1.5 flex items-center justify-between gap-3">
+                  <span class="num text-[10px]" :class="contactOverflow ? 'text-red' : 'text-muted'">
+                    {{ contactDraft.length }}/{{ CONTACT_MAX_LEN }}
+                  </span>
+                  <div class="flex items-center gap-1.5">
+                    <button type="button" class="btn btn-ghost btn-sm" @click="closeContact">取消</button>
+                    <button
+                      type="button"
+                      class="btn btn-quiet btn-sm"
+                      :disabled="!contactDraft.trim() || contactOverflow || contactBusy"
+                      @click="stepToConfirm"
+                    >
+                      下一步 <Icon name="arrowRight" :size="12" />
+                    </button>
+                  </div>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="rounded-[10px] border border-red/40 bg-red/5 px-3 py-2.5">
+                  <p class="text-[11.5px] leading-relaxed text-red">
+                    将真实发送给 {{ contactRecipient }}，内容无法撤回。发送用的是你的闲鱼账号，频率太高可能被平台限制。
+                  </p>
+                  <p v-if="recentSameText" class="mt-1 text-[11px] leading-relaxed text-red">
+                    注意：24 小时内已经给这位卖家发过一模一样的话。
+                  </p>
+                </div>
+                <p class="mt-2.5 rounded-[10px] bg-paper px-3 py-2 text-[12.5px] leading-relaxed text-ink">
+                  {{ contactDraft }}
+                </p>
+                <div class="mt-2.5 flex items-center justify-between gap-3">
+                  <span class="num text-[10px] text-muted">确认后不可撤回</span>
+                  <div class="flex items-center gap-1.5">
+                    <button type="button" class="btn btn-ghost btn-sm" @click="backToEdit">返回修改</button>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      :disabled="contactBusy"
+                      @click="confirmContact"
+                    >
+                      <Icon name="send" :size="12" />
+                      {{ contactBusy ? '发送中…' : '确认发送' }}
+                    </button>
+                  </div>
+                </div>
+              </template>
+
+              <p v-if="contactError" class="mt-2 text-[11px] leading-relaxed text-red">{{ contactError }}</p>
+              <p v-if="contactBusy" class="mt-2 flex items-center gap-1.5 text-[11px] text-muted">
+                <Icon name="loader" :size="12" class="animate-spin" /> 正在用你的账号打开会话并发送，大约需要十几秒…
+              </p>
+            </div>
+
+            <ul v-else-if="messages.length" class="mt-3 space-y-1.5 border-t border-line pt-2.5">
+              <li
+                v-for="record in messages.slice(0, 3)"
+                :key="record.id"
+                class="flex items-baseline gap-2 text-[11px] leading-relaxed"
+              >
+                <span class="num shrink-0 text-muted">{{ fmtStamp(record.created_at).slice(6) }}</span>
+                <span
+                  class="shrink-0"
+                  :class="contactStatusClass[record.status] ?? 'text-muted'"
+                  :title="record.reason ?? undefined"
+                >
+                  {{ contactStatusLabel[record.status] ?? record.status }}
+                </span>
+                <span class="min-w-0 flex-1 truncate text-ink-2" :title="record.text">{{ record.text }}</span>
+              </li>
+            </ul>
+          </div>
+
+          <div class="mt-4 border-t border-line pt-3">
+            <div class="flex items-center justify-between gap-3">
+              <h4 class="text-[11px] text-ink-2">卖家回复 · 让 AI 再判断</h4>
+              <span class="text-[9.5px] text-muted">只分析，不发消息</span>
+            </div>
+            <div v-if="followups.length" class="mt-2 space-y-2">
+              <template v-for="entry in followups" :key="entry.id">
+                <div v-if="entry.role === 'seller'" class="flex justify-end">
+                  <p class="max-w-[88%] rounded-[10px] rounded-br-[3px] bg-ink px-3 py-2 text-[11.5px] leading-relaxed text-paper">
+                    {{ entry.text }}
+                  </p>
+                </div>
+                <div v-else class="max-w-[92%] rounded-[10px] rounded-bl-[3px] border border-line bg-paper-2 px-3 py-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span
+                      v-if="entry.payload?.verdict"
+                      class="rounded-full border px-1.5 py-[1px] text-[9.5px] leading-none"
+                      :class="chipTone[verdictChip(entry.payload.verdict).tone]"
+                    >
+                      {{ verdictChip(entry.payload.verdict).label }}
+                    </span>
+                    <span class="text-[9.5px] text-muted">AI</span>
+                  </div>
+                  <p class="mt-1 text-[11.5px] leading-relaxed text-ink">{{ entry.text }}</p>
+                  <p
+                    v-if="entry.payload?.ask_seller"
+                    class="mt-1 text-[10.5px] leading-relaxed text-ink-2"
+                  >
+                    下一句：{{ entry.payload.ask_seller }}
+                  </p>
+                </div>
+              </template>
+            </div>
+            <textarea
+              v-model="followupDraft"
+              rows="3"
+              class="field mt-2.5 w-full resize-none text-[12px] leading-relaxed"
+              placeholder="把卖家在闲鱼里的回复粘贴到这里，例如「电池健康 92%，无拆修，可以验机」"
+              :disabled="followupBusy"
+            ></textarea>
+            <div class="mt-1.5 flex items-center justify-between gap-3">
+              <span class="num text-[10px]" :class="followupDraft.length > 2000 ? 'text-red' : 'text-muted'">
+                {{ followupDraft.length }}/2000
+              </span>
+              <button
+                type="button"
+                class="btn btn-quiet btn-sm"
+                :disabled="!followupDraft.trim() || followupDraft.length > 2000 || followupBusy"
+                @click="submitFollowup"
+              >
+                <Icon name="send" :size="12" />
+                {{ followupBusy ? '分析中…' : '结合回复分析' }}
+              </button>
+            </div>
+            <p v-if="followupError" class="mt-1.5 text-[11px] leading-relaxed text-red">{{ followupError }}</p>
           </div>
 
           <div v-if="llm?.missing_info?.length" class="mt-4">
@@ -417,7 +863,7 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
         </p>
 
         <p v-else class="mt-2.5 text-[12px] leading-relaxed text-ink-2">
-          这条还没过 AI 复核。打开设置里的 AI 开关、并在关注里勾选「AI 复核」，下一轮就会补上。
+          这条还没做过 AI 复核。点右上角「让 AI 复核」，只分析这一条，不碰其它候选，也不会自动重复调用。
         </p>
       </section>
 

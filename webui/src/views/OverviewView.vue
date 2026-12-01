@@ -14,6 +14,7 @@ import { useNow } from '../lib/useNow'
 import { useRowIntro } from '../lib/useRowIntro'
 import {
   countdown,
+  dealRef,
   fmtMoney,
   fmtNumber,
   fmtStamp,
@@ -94,7 +95,7 @@ const metrics = computed(() => {
       value: data?.today_items ?? 0,
       decimals: 0,
       unit: '条',
-      sub: `共 ${fmtNumber(data?.total_items ?? 0)} 条在库`,
+      sub: `共 ${fmtNumber(data?.active_items ?? data?.total_items ?? 0)} 条在售`,
     },
     {
       label: '今日推送',
@@ -162,7 +163,9 @@ const bestMeta = computed(() => {
     .join(' · ')
 })
 const bestDiscount = computed(() =>
-  bestItem.value ? relativeText(bestItem.value.price, bestItem.value.market_median) : '',
+  bestItem.value
+    ? relativeText(bestItem.value.price, dealRef(bestItem.value.market_p25, bestItem.value.market_median))
+    : '',
 )
 const bestReasons = computed(() => (bestItem.value?.reasons_json ?? []).slice(0, 3))
 
@@ -478,7 +481,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
                   <th class="px-1 py-2.5"><span class="label-xs">分数</span></th>
                   <th class="px-3 py-2.5"><span class="label-xs">商品</span></th>
                   <th class="px-1 py-2.5 text-right"><span class="label-xs">价格</span></th>
-                  <th class="px-3 py-2.5"><span class="label-xs">对比中位价</span></th>
+                  <th class="px-3 py-2.5"><span class="label-xs">对比下四分位</span></th>
                   <th class="px-3 py-2.5"><span class="label-xs">卖家</span></th>
                   <th class="px-1 py-2.5"><span class="label-xs">发现</span></th>
                   <th class="px-5 py-2.5 text-right"><span class="label-xs">操作</span></th>
@@ -532,7 +535,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
                     <span class="num text-[13.5px] leading-none text-ink">{{ fmtMoney(row.price) }}</span>
                   </td>
                   <td class="px-3 py-3 align-middle">
-                    <MedianBar :price="row.price" :median="row.market_median" />
+                    <MedianBar :price="row.price" :median="dealRef(row.market_p25, row.market_median)" />
                   </td>
                   <td class="px-3 py-3 align-middle">
                     <span class="block truncate text-[11px] text-ink-2">{{ row.seller_nick || '匿名' }}</span>
@@ -587,9 +590,9 @@ onBeforeUnmount(() => window.clearInterval(timer))
                 </div>
                 <div class="mt-2.5 flex items-baseline gap-2">
                   <span class="num text-[15px] leading-none text-ink">{{ fmtMoney(row.price) }}</span>
-                  <span class="text-[10px] text-ink-2">{{ relativeText(row.price, row.market_median) }}</span>
+                  <span class="text-[10px] text-ink-2">{{ relativeText(row.price, dealRef(row.market_p25, row.market_median)) }}</span>
                 </div>
-                <MedianBar class="mt-2" :price="row.price" :median="row.market_median" />
+                <MedianBar class="mt-2" :price="row.price" :median="dealRef(row.market_p25, row.market_median)" />
               </div>
               <div class="shrink-0 pt-0.5">
                 <ScoreMark
@@ -616,6 +619,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
       :open="drawerOpen"
       :item-id="activeItem?.item_id ?? null"
       :initial="activeItem"
+      :watch-id="activeItem?.score_watch ?? null"
       @close="closeItem"
       @updated="onFeedback"
     />

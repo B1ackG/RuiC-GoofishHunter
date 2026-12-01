@@ -1,0 +1,331 @@
+"""AI 复核：DeepSeek 默认 thinking 不能把 content 吃空，失败要落库而不是静默丢掉。"""
+import asyncio
+
+import httpx
+
+from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo
+from hunter.scoring import llm
+
+
+def test_parse_json_strips_fences():
+    assert llm.parse_json('```json\n{"verdict":"skip"}\n```')["verdict"] == "skip"
+
+
+def test_message_text_falls_back_to_reasoning():
+    payload = {"choices": [{"message": {"content": "", "reasoning_content": '{"verdict":"watch"}'}}]}
+    assert llm._message_text(payload) == '{"verdict":"watch"}'
+
+
+def test_deepseek_request_disables_thinking():
+    body = llm.build_request("deepseek-flash", "hello", "https://api.deepseek.com")
+    assert body["thinking"] == {"type": "disabled"}
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["max_tokens"] >= 1024
+
+
+def test_non_deepseek_request_stays_compatible():
+    body = llm.build_request("gpt-4o-mini", "hello", "https://api.openai.com/v1")
+    assert "thinking" not in body
+    assert "response_format" not in body
+
+
+def test_market_desc_tolerates_missing_p75():
+    """手动复核从 scores 表反推 MarketStats，表里没有 p75，不能因此炸掉。"""
+    market = MarketStats(count=60, median=247.0, p25=199.75, basis="同存储 256G")
+    desc = llm._market_desc(market)
+    assert "中位 ¥247" in desc
+    assert "四分位" not in desc
+
+    prompt = llm.build_prompt(
+        title="便携屏", price=200, detail=None, seller=None, market=market,
+        result=ScoreResult(score=37, verdict="放弃"),
+    )
+    assert "中位 ¥247" in prompt
+
+
+class _FakeResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+        self.text = ""
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+            raise httpx.HTTPStatusError("bad", request=request, response=httpx.Response(self.status_code, request=request))
+
+    def json(self):
+        return self._payload
+
+
+class _FakeClient:
+    last_body = None
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def post(self, url, json=None, headers=None):
+        _FakeClient.last_body = json
+        return _FakeResponse({
+            "choices": [{"message": {"content": '{"verdict":"skip","confidence":0.9,"summary":"漏液","missing_info":[],"risks":[],"ask_seller":"能通电吗","condition":"面板坏了"}'}}],
+        })
+
+
+def test_adjudicate_writes_json_and_disables_thinking(monkeypatch):
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    settings = {
+        "llm_enabled": "1",
+        "llm_api_key": "sk-test",
+        "llm_base_url": "https://api.deepseek.com",
+        "llm_model": "deepseek-flash",
+    }
+    payload = asyncio.run(llm.adjudicate(
+        title="漏液屏",
+        price=200,
+        detail=None,
+        seller=None,
+        market=MarketStats(),
+        result=ScoreResult(score=80, verdict="强烈推荐"),
+        settings=settings,
+    ))
+    assert payload["verdict"] == "skip"
+    assert _FakeClient.last_body["thinking"] == {"type": "disabled"}
+
+
+def test_adjudicate_saves_parse_error(monkeypatch):
+    class EmptyClient(_FakeClient):
+        async def post(self, url, json=None, headers=None):
+            return _FakeResponse({"choices": [{"message": {"content": "", "reasoning_content": "先想一想"}}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", EmptyClient)
+    payload = asyncio.run(llm.adjudicate(
+        title="x",
+        price=1,
+        detail=None,
+        seller=None,
+        market=MarketStats(),
+        result=ScoreResult(score=80, verdict="值得看"),
+        settings={"llm_enabled": "1", "llm_api_key": "sk-test", "llm_base_url": "https://api.deepseek.com"},
+    ))
+    assert payload["error"] == "模型没返回合法 JSON"
+    assert "raw" in payload
+
+
+# --------------------------------------------------------------------------- prompt v2
+def _full_prompt(**overrides):
+    detail = ItemDetail(
+        item_id="1001", title="vivo X200 Pro 16+512", price=2200, original_price=4999,
+        desc="自用一年，无拆修，屏幕完好。" * 10,
+        labels={"成色": "几乎全新", "拆修和功能": "无拆修", "版本": "国行", "存储容量": "512G"},
+    )
+    seller = SellerInfo(
+        seller_id="s1", nick="小明", credit_text="信用极好", reg_days=1400, item_count=12,
+        sold_count=30, reply_ratio=92, good_ratio=99.2, rate_total=88, city="江苏", zhima=1,
+    )
+    market = MarketStats(count=9, median=2600, p25=2400, p75=2800, minimum=2200,
+                         maximum=3000, basis="同规格 512G · 9 个样本")
+    result = ScoreResult(score=88, verdict="强烈推荐", reasons=["比中位低 15%", "成色好"],
+                         flags=["包邮"], breakdown={"价格": 23.5, "成色": 9.9, "风险": -2},
+                         market=market, spec_key="16+512", discount_pct=15.4)
+    kwargs = dict(
+        title="vivo X200 Pro 16+512", price=2200, detail=detail, seller=seller,
+        market=market, result=result,
+        item={"item_id": "1001", "title": "vivo X200 Pro", "price": 2200,
+              "browse_cnt": 1200, "collect_cnt": 56, "want_cnt": 12,
+              "publish_at": "2026-11-01T10:00:00", "area": "江苏", "transport_fee": 0},
+        track={"samples": 3, "first_price": 2600, "current_price": 2200, "min_price": 2200,
+               "max_price": 2600, "drop_count": 2, "rise_count": 0, "list_days": 22,
+               "want_from": 3, "want_to": 12,
+               "points": [{"day": "11-01", "price": 2600}, {"day": "11-20", "price": 2200}]},
+        competitors=[
+            {"price": 2400, "spec_key": "16+512", "labels": {"成色": "几乎全新"},
+             "want_cnt": 8, "publish_at": "2026-11-10T00:00:00", "seller_nick": "阿强",
+             "title": "同款 512G 便携屏"},
+            {"price": 2600, "spec_key": "16+512", "labels": {}, "want_cnt": 3,
+             "publish_at": "2026-11-05T00:00:00", "seller_nick": "小李", "title": "X200 Pro"},
+        ],
+    )
+    kwargs.update(overrides)
+    return llm.build_prompt(**kwargs)
+
+
+def test_prompt_contains_all_sections_and_deep_fields():
+    prompt = _full_prompt()
+    for section in ("【商品】", "【卖家】", "【市场口径】", "【同规格竞品】", "【价格轨迹】",
+                    "【热度】", "【规则分】", "【描述】"):
+        assert section in prompt
+    assert "好评率 99%" in prompt and "88 条评价" in prompt and "已售 30 件" in prompt
+    assert "¥2,400" in prompt and "同款 512G" in prompt
+    assert "降价 2 次" in prompt and "想要 3→12" in prompt
+    assert "浏览 1200" in prompt and "想要/浏览 1.0%" in prompt
+    assert "国行" in prompt and "包邮" in prompt
+
+
+def test_prompt_omits_empty_sections():
+    prompt = llm.build_prompt(
+        title="x", price=100, detail=None, seller=None, market=MarketStats(),
+        result=ScoreResult(score=40, verdict="观望"), competitors=[], track=None,
+    )
+    assert "无同规格竞品" in prompt
+    assert "还没有价格轨迹" in prompt
+
+
+def test_prompt_budget_trims_competitors_before_desc():
+    competitors = [
+        {"price": 1000 + index, "spec_key": "16+512", "labels": {"成色": "几乎全新"},
+         "want_cnt": index, "publish_at": "2026-11-01T00:00:00", "seller_nick": "卖家",
+         "title": "很长的竞品标题用来占预算" * 2}
+        for index in range(8)
+    ]
+    # 规则理由很长时把 prompt 顶过预算：先牺牲竞品，再压描述
+    fat = ScoreResult(
+        score=88, verdict="强烈推荐", reasons=["理由" * 300] * 6,
+        flags=["包邮"], breakdown={"价格": 23.5}, market=MarketStats(count=9, median=2600),
+    )
+    prompt = _full_prompt(detail=ItemDetail(item_id="1001", desc="长描述" * 800),
+                          competitors=competitors, result=fat)
+    assert len(prompt) <= llm.MAX_PROMPT_CHARS
+    assert "（竞品过多，已省略）" in prompt
+
+
+def test_prompt_version_is_v3():
+    assert llm.PROMPT_VERSION == "hunter-adj-3"
+
+
+def test_prompt_mentions_images_and_seller_history():
+    prompt = llm.build_prompt(
+        title="x", price=100, detail=None, seller=None, market=MarketStats(),
+        result=ScoreResult(score=60, verdict="观望"),
+        images=["data:image/jpeg;base64,AAA"],
+        seller_reply="无拆修，电池 92%",
+        history=[{"role": "seller", "text": "还在的"},
+                 {"role": "ai", "text": "上一轮结论", "payload": {"summary": "值得问"}}],
+    )
+    assert "【实拍图】" in prompt and "共 1 张实拍图" in prompt
+    assert "卖家（新回复）：无拆修，电池 92%" in prompt
+    assert "卖家：还在的" in prompt and "你上一轮：值得问" in prompt
+    assert "image_findings" in prompt and "reply_analysis" in prompt
+
+
+def test_request_includes_image_parts():
+    body = llm.build_request("m", "hello", "https://api.deepseek.com",
+                             images=["data:image/jpeg;base64,AAA"])
+    content = body["messages"][1]["content"]
+    assert isinstance(content, list)
+    assert content[0] == {"type": "text", "text": "hello"}
+    assert content[1]["type"] == "image_url"
+    assert content[1]["image_url"]["url"].startswith("data:image/jpeg")
+
+
+def test_normalize_image_fields():
+    payload = llm.normalize_payload(
+        {"verdict": "watch", "image_findings": ["边缘有磕碰", "边缘有磕碰", ""],
+         "reply_analysis": "  卖家回避了拆修问题  "},
+        model="m",
+    )
+    assert payload["image_findings"] == ["边缘有磕碰"]
+    assert payload["reply_analysis"] == "卖家回避了拆修问题"
+
+
+def test_adjudicate_falls_back_to_text_when_vision_rejected(monkeypatch):
+    calls = {"n": 0}
+
+    class VisionUnsupported(_FakeClient):
+        async def post(self, url, json=None, headers=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _FakeResponse({"error": "image not supported"}, status=400)
+            return _FakeResponse({"choices": [{"message": {
+                "content": '{"verdict":"watch","confidence":0.7}'
+            }}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", VisionUnsupported)
+    payload = asyncio.run(llm.adjudicate(
+        title="x", price=100, detail=None, seller=None, market=MarketStats(),
+        result=ScoreResult(score=70, verdict="值得看"),
+        settings={"llm_enabled": "1", "llm_api_key": "sk-test",
+                  "llm_base_url": "https://api.deepseek.com"},
+        images=["data:image/jpeg;base64,AAA"],
+    ))
+    assert calls["n"] == 2
+    assert payload["verdict"] == "watch"
+    assert payload["vision_fallback"] is True
+    assert payload["images_used"] == 0
+
+
+# --------------------------------------------------------------------------- 强校验
+def test_normalize_clamps_confidence_and_ai_score():
+    payload = llm.normalize_payload(
+        {"verdict": "buy", "confidence": 1.7, "ai_score": "88", "missing_info": [],
+         "risks": []},
+        model="m",
+    )
+    assert payload["confidence"] == 1.0 and payload["ai_score"] == 88
+
+    low = llm.normalize_payload({"verdict": "skip", "confidence": -3, "ai_score": "abc"}, model="m")
+    assert low["confidence"] == 0.0 and low["ai_score"] is None
+
+
+def test_normalize_rejects_unknown_verdict():
+    payload = llm.normalize_payload({"verdict": "maybe", "confidence": 0.5}, model="m")
+    assert payload["verdict"] == ""
+    assert payload["invalid_verdict"] == "maybe"
+    assert "不在枚举内" in payload["error"]
+
+
+def test_normalize_synonyms_and_list_cleanup():
+    payload = llm.normalize_payload(
+        {"verdict": "放弃", "confidence": 0.8,
+         "risks": ["漏液", "漏液", "", "  换过屏  "], "missing_info": "不是列表"},
+        model="m",
+    )
+    assert payload["verdict"] == "skip"
+    assert payload["risks"] == ["漏液", "换过屏"]
+    assert payload["missing_info"] == []
+
+
+def test_adjudicate_accepts_missing_ai_score(monkeypatch):
+    class PlainClient(_FakeClient):
+        async def post(self, url, json=None, headers=None):
+            return _FakeResponse({"choices": [{"message": {
+                "content": '{"verdict":"watch","confidence":0.6,"summary":"再看看"}'
+            }}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", PlainClient)
+    payload = asyncio.run(llm.adjudicate(
+        title="x", price=100, detail=None, seller=None, market=MarketStats(),
+        result=ScoreResult(score=70, verdict="值得看"),
+        settings={"llm_enabled": "1", "llm_api_key": "sk-test",
+                  "llm_base_url": "https://api.deepseek.com"},
+    ))
+    assert payload["verdict"] == "watch"
+    assert payload["ai_score"] is None
+
+
+def test_adjudicate_retries_once_on_timeout(monkeypatch):
+    calls = {"n": 0}
+
+    class FlakyClient(_FakeClient):
+        async def post(self, url, json=None, headers=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise httpx.TimeoutException("slow")
+            return _FakeResponse({"choices": [{"message": {
+                "content": '{"verdict":"buy","confidence":0.9}'
+            }}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FlakyClient)
+    payload = asyncio.run(llm.adjudicate(
+        title="x", price=100, detail=None, seller=None, market=MarketStats(),
+        result=ScoreResult(score=80, verdict="值得看"),
+        settings={"llm_enabled": "1", "llm_api_key": "sk-test",
+                  "llm_base_url": "https://api.deepseek.com"},
+    ))
+    assert calls["n"] == 2
+    assert payload["verdict"] == "buy"

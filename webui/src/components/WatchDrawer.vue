@@ -98,11 +98,14 @@ watch(
   { immediate: true },
 )
 
-function numeric(text: string): number | null {
-  const trimmed = text.trim()
+function numeric(value: string | number | null | undefined): number | null {
+  // Vue 3.5 对 <input type="number"> 会把 v-model 写成数字；
+  // 改间隔/价格后再保存时不能再假定是 string，否则 .trim() 一抛，请求发不出去。
+  if (value === null || value === undefined) return null
+  const trimmed = String(value).trim()
   if (!trimmed) return null
-  const value = Number(trimmed)
-  return Number.isFinite(value) ? value : null
+  const parsed = Number(trimmed)
+  return Number.isFinite(parsed) ? parsed : null
 }
 
 function buildPayload(): WatchInput {
@@ -289,12 +292,12 @@ const scorePresets = [50, 60, 70, 80]
         </div>
 
         <div class="col-span-2">
-          <FormField label="备注" hint="可留空">
+          <FormField label="备注" hint="空格分开写「不要xxx」；标题出现这些词就不算命中、不进中位价">
             <textarea
               v-model="form.note"
               class="field field-area"
               rows="2"
-              placeholder="比如：只收 512G、不要拆修的"
+              placeholder="不要套装 不要配件"
             ></textarea>
           </FormField>
         </div>

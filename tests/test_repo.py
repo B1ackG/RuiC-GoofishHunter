@@ -1,4 +1,7 @@
 """数据层测试：全局去重、快照只在变价时记、评分按关注隔离。"""
+from datetime import datetime, timedelta
+
+from hunter import db as dbmod
 from hunter import repo
 from hunter.models import ItemCard, ScoreResult, MarketStats, Watch
 
@@ -16,9 +19,13 @@ def test_watch_crud(fresh_db):
     watch = _watch()
     assert watch.id
     assert repo.watch_get(watch.id).name == "vivo"
-    repo.watch_update(watch.id, {"min_score": 75, "enabled": False})
+    repo.watch_update(watch.id, {"min_score": 75, "enabled": False, "min_price": 1500})
     updated = repo.watch_get(watch.id)
     assert updated.min_score == 75 and updated.enabled is False
+    assert updated.min_price == 1500
+    repo.watch_update(watch.id, {"min_price": None, "note": ""})
+    updated = repo.watch_get(watch.id)
+    assert updated.min_price is None and updated.note == ""
     repo.watch_delete(watch.id)
     assert repo.watch_get(watch.id) is None
 
@@ -43,6 +50,27 @@ def test_market_prices_only_include_watch_items(fresh_db):
     assert sorted(price for price, _ in prices) == [2400.0, 2600.0]
 
 
+def test_market_prices_skip_title_mismatch(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001", 2400))
+    repo.item_upsert_card(_card("1002", 99, title="充电器 通用"))
+    repo.snapshot_add("1001", watch.id, 2400, 1)
+    repo.snapshot_add("1002", watch.id, 99, 1)
+    prices = repo.market_prices(watch.id)
+    assert [price for price, _ in prices] == [2400.0]
+
+
+def test_market_prices_skip_note_exclusions(fresh_db):
+    watch = _watch()
+    repo.watch_update(watch.id, {"note": "不要套装 不要配件"})
+    repo.item_upsert_card(_card("1001", 2400))
+    repo.item_upsert_card(_card("1002", 99, title="vivo X200 Pro 摄影套装"))
+    repo.snapshot_add("1001", watch.id, 2400, 1)
+    repo.snapshot_add("1002", watch.id, 99, 1)
+    prices = repo.market_prices(watch.id)
+    assert [price for price, _ in prices] == [2400.0]
+
+
 def test_scores_are_isolated_per_watch(fresh_db):
     w1, w2 = _watch("a"), _watch("b")
     repo.item_upsert_card(_card())
@@ -64,6 +92,21 @@ def test_items_list_orders_by_score(fresh_db):
     assert [row["score"] for row in rows] == [90, 70, 50]
 
 
+def test_items_list_orders_by_publish_time(fresh_db):
+    watch = _watch()
+    plan = (("old-pub", "2026-11-01T10:00:00"), ("new-pub", "2026-11-20T10:00:00"), ("no-pub", None))
+    for item_id, publish_at in plan:
+        repo.item_upsert_card(ItemCard(item_id=item_id, title=item_id, price=2000,
+                                       seller_id="s1", publish_at=publish_at))
+        repo.score_upsert(item_id, watch.id, ScoreResult(score=80, verdict="值得看"))
+    # 没发布时间的按「第一次被发现」兜底，这里把它压到最早，验证不会插到最前
+    with repo.db() as conn:
+        conn.execute("UPDATE items SET first_seen_at = '2026-10-01T10:00:00' WHERE item_id = 'no-pub'")
+
+    rows = repo.items_list(watch_id=watch.id, order="publish", limit=10)
+    assert [row["item_id"] for row in rows] == ["new-pub", "old-pub", "no-pub"]
+
+
 def test_feedback_roundtrip(fresh_db):
     repo.item_upsert_card(_card())
     repo.item_set_feedback("1001", "good", "已聊，卖家爽快")
@@ -80,3 +123,479 @@ def test_overview_counts(fresh_db):
     assert stats["total_items"] == 1
     assert stats["active_watches"] == 1
     assert stats["by_verdict"]["值得看"] == 1
+
+
+def test_scores_pending_llm_skips_success_and_keeps_errors(fresh_db):
+    watch = _watch()
+    for item_id, score in (("low", 40), ("empty", 80), ("ok", 90), ("err", 70)):
+        repo.item_upsert_card(_card(item_id))
+        repo.score_upsert(item_id, watch.id, ScoreResult(score=score, verdict="值得看"))
+    repo.score_set_llm("ok", watch.id, {"verdict": "skip", "summary": "漏液"})
+    repo.score_set_llm("err", watch.id, {"error": "HTTP 400: thinking", "prompt_version": "x"})
+    pending = repo.scores_pending_llm(watch.id, min_score=60, limit=8)
+    assert [row["item_id"] for row in pending] == ["empty", "err"]
+
+
+# --------------------------------------------------------------------------- 在售状态
+def test_sold_items_are_hidden_from_library_and_market(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001", 2400))
+    repo.item_upsert_card(_card("1002", 2600))
+    for item_id, price in (("1001", 2400), ("1002", 2600)):
+        repo.snapshot_add(item_id, watch.id, price, 1)
+        repo.score_upsert(item_id, watch.id, ScoreResult(score=70, verdict="值得看"))
+
+    repo.item_mark_sold("1001", "已售出", source="auto")
+
+    active = repo.items_list(watch_id=watch.id, limit=10)
+    assert [row["item_id"] for row in active] == ["1002"]
+    assert len(repo.items_list(watch_id=watch.id, limit=10, include_gone=True)) == 2
+    assert repo.items_count(watch_id=watch.id, include_gone=False) == 1
+    assert repo.items_count(watch_id=watch.id) == 2
+
+    # 已售商品的成交价不能拉低在售行情
+    assert [price for price, _ in repo.market_prices(watch.id)] == [2600.0]
+
+    stats = repo.overview_stats()
+    assert stats["active_items"] == 1 and stats["sold_items"] == 1
+    assert stats["best"]["title"] == _card("1002").title
+
+
+def test_reappearing_item_clears_auto_sold_but_keeps_manual(fresh_db):
+    repo.item_upsert_card(_card("1001"))
+    repo.item_mark_sold("1001", "已售出", source="auto")
+    repo.item_upsert_card(_card("1001"))
+    assert repo.item_get("1001")["sold_at"] is None
+
+    repo.item_mark_sold("1001", "已售出", source="manual")
+    repo.item_upsert_card(_card("1001"))
+    item = repo.item_get("1001")
+    assert item["sold_at"] and item["sold_source"] == "manual"
+
+    # 人工恢复必须能清掉人工标记（自动复核遇到人工标记则不动）
+    repo.item_mark_active("1001")
+    assert repo.item_get("1001")["sold_at"] is None
+
+
+def test_status_candidates_skip_checked_items(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=88, verdict="强烈推荐"))
+
+    rows = repo.items_status_candidates(watch_id=watch.id, ttl_hours=12)
+    assert [row["item_id"] for row in rows] == ["1001"]
+
+    repo.item_status_update("1001", status="在线")
+    assert repo.items_status_candidates(watch_id=watch.id, ttl_hours=12) == []
+
+
+def test_deal_feedback_hides_item_and_cancel_restores(fresh_db):
+    """人工标「已成交」= 不在售：从商品库收起；取消标记后回到在售。"""
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=88, verdict="强烈推荐"))
+
+    repo.item_set_feedback("1001", "deal")
+    item = repo.item_get("1001")
+    assert item["sold_at"]
+    assert item["sold_reason"] == "已成交"
+    assert item["sold_source"] == "feedback"
+    assert repo.items_list(watch_id=watch.id) == []
+
+    repo.item_set_feedback("1001", "")
+    item = repo.item_get("1001")
+    assert item["sold_at"] is None and item["feedback"] is None
+    assert len(repo.items_list(watch_id=watch.id)) == 1
+
+
+def test_clearing_deal_keeps_platform_sold_state(fresh_db):
+    """平台已判定的已售/下架，不会因为取消成交标记而被恢复。"""
+    repo.item_upsert_card(_card("1001"))
+    repo.item_status_update("1001", gone_reason="已下架", status="已下架", source="auto")
+    repo.item_set_feedback("1001", "deal")
+    assert repo.item_get("1001")["sold_source"] == "auto"
+
+    repo.item_set_feedback("1001", "")
+    item = repo.item_get("1001")
+    assert item["sold_at"] and item["sold_source"] == "auto"
+
+
+def test_existing_deal_feedback_is_backfilled_on_init(fresh_db):
+    """老库里手标成交、但没有 sold_at 的记录，启动时补成不在售。"""
+    from hunter.db import init_db
+
+    repo.item_upsert_card(_card("1001"))
+    with repo.db() as conn:
+        conn.execute(
+            "UPDATE items SET feedback = 'deal', feedback_at = ? WHERE item_id = ?",
+            ("2026-11-20T10:00:00", "1001"),
+        )
+    assert repo.item_get("1001")["sold_at"] is None
+
+    init_db()
+    item = repo.item_get("1001")
+    assert item["sold_at"] == "2026-11-20T10:00:00"
+    assert item["sold_reason"] == "已成交"
+    assert item["sold_source"] == "feedback"
+
+
+# --------------------------------------------------------------------------- 消息审计
+def test_messages_audit_and_idempotency(fresh_db):
+    first = repo.message_add(
+        item_id="1001", text="你好，还在吗？", status="sent", account="default",
+        seller_id="9001", seller_nick="小明", request_id="req-1", raw={"ok": True},
+    )
+    assert first
+
+    # 同一个 request_id 只允许落一条
+    assert repo.message_add(
+        item_id="1001", text="你好，还在吗？", status="sent", account="default",
+        seller_id="9001", request_id="req-1",
+    ) is None
+
+    rows = repo.messages_for_item("1001")
+    assert len(rows) == 1
+    assert rows[0]["raw"] == {"ok": True}
+    assert repo.message_by_request("req-1")["text"] == "你好，还在吗？"
+    assert repo.message_last_sent_at("default") == rows[0]["created_at"]
+
+    # 不带 request_id 的（脚本/失败重试）可以有多条
+    repo.message_add(item_id="1001", text="第二条", status="failed", account="default")
+    assert len(repo.messages_for_item("1001")) == 2
+    assert repo.messages_for_item("1001")[0]["text"] == "第二条"
+
+
+def test_card_refresh_keeps_detail_images(fresh_db):
+    from hunter.models import ItemDetail
+
+    repo.item_upsert_card(ItemCard(item_id="1001", title="t", price=100, pic="https://img/a.jpg"))
+    repo.item_apply_detail(ItemDetail(item_id="1001", images=[
+        "https://img/a.jpg", "https://img/b.jpg", "https://img/c.jpg",
+    ]))
+    assert len(repo.item_get("1001")["pics_json"]) == 3
+
+    # 列表卡只有一张封面，不能把详情里的另外两张覆盖掉
+    repo.item_upsert_card(ItemCard(item_id="1001", title="t", price=100, pic="https://img/a.jpg"))
+    assert len(repo.item_get("1001")["pics_json"]) == 3
+
+
+def test_followups_roundtrip(fresh_db):
+    repo.followup_add("1001", 1, "seller", "无拆修，电池 92%")
+    repo.followup_add("1001", 1, "ai", "回复可信，但没答屏幕", {"verdict": "watch"})
+    repo.followup_add("1001", 2, "seller", "别的关注下的回复")
+
+    rows = repo.followups_for_item("1001", 1)
+    assert [row["role"] for row in rows] == ["seller", "ai"]
+    assert rows[1]["payload"]["verdict"] == "watch"
+    assert len(repo.followups_for_item("1001")) == 3
+
+
+def test_backfill_marks_legacy_sold_status_once(fresh_db):
+    repo.item_upsert_card(_card("1001"))
+    with repo.db() as conn:
+        conn.execute(
+            "UPDATE items SET status = '卖掉了', status_checked_at = '2026-11-25T10:00:00', "
+            "sold_at = NULL WHERE item_id = '1001'"
+        )
+        conn.execute("DELETE FROM settings WHERE key = 'sold_status_backfill_v1'")
+        assert dbmod._backfill_sold_status(conn) == 1
+
+    item = repo.item_get("1001")
+    assert item["sold_at"] == "2026-11-25T10:00:00"
+    assert item["sold_reason"] == "已售出" and item["sold_source"] == "auto"
+    assert repo.items_list(min_score=0) == []
+
+    # 只补一次：用户手动恢复在售后，重启不能又标回已售
+    with repo.db() as conn:
+        conn.execute(
+            "UPDATE items SET sold_at = NULL, sold_reason = NULL, sold_source = NULL "
+            "WHERE item_id = '1001'"
+        )
+        assert dbmod._backfill_sold_status(conn) == 0
+    assert repo.item_get("1001")["sold_at"] is None
+
+
+# --------------------------------------------------------------------------- 风控退避 / 复核预算
+def test_account_risk_backoff_follows_sequence_and_clears(fresh_db):
+    repo.account_ensure("default")
+    assert repo.account_risk_bump("default", base_sec=900) == (900, 1)
+    assert repo.account_risk_bump("default", base_sec=900) == (3600, 2)
+    assert repo.account_risk_bump("default", base_sec=900) == (14400, 3)
+    assert repo.account_risk_bump("default", base_sec=900) == (43200, 4)
+    assert repo.account_risk_bump("default", base_sec=900) == (43200, 5)
+
+    assert repo.account_cooldown_remaining("default") > 800
+    assert repo.account_get_by_name("default")["status"] == "risk"
+
+    repo.account_risk_clear("default")
+    account = repo.account_get_by_name("default")
+    assert account["risk_strikes"] == 0 and account["cooldown_until"] is None
+    assert repo.account_cooldown_remaining("default") == 0
+
+
+def test_watches_postpone_account_pushes_due_watches(fresh_db):
+    watch = _watch()
+    repo.account_ensure("default")
+    assert repo.watches_postpone_account("default", 900) >= 1
+    updated = repo.watch_get(watch.id)
+    assert datetime.fromisoformat(updated.next_run_at) > datetime.now() + timedelta(seconds=800)
+    assert repo.watches_postpone_account("default", 0) == 0
+
+
+def test_restore_runtime_cooldowns_skips_expired(fresh_db):
+    repo.account_ensure("default")
+    repo.account_risk_bump("default", base_sec=900)
+    restored = []
+    assert repo.restore_runtime_cooldowns(lambda name, sec: restored.append((name, sec))) == 1
+    assert restored[0][0] == "default" and restored[0][1] > 800
+
+    with repo.db() as conn:
+        conn.execute(
+            "UPDATE accounts SET cooldown_until = ? WHERE name = ?",
+            ((datetime.now() - timedelta(seconds=5)).isoformat(timespec="seconds"), "default"),
+        )
+    restored.clear()
+    assert repo.restore_runtime_cooldowns(lambda name, sec: restored.append((name, sec))) == 0
+    assert restored == []
+
+
+def test_recheck_usage_is_summed_per_day(fresh_db):
+    repo.recheck_add("default", 10)
+    repo.recheck_add("default", 5)
+    repo.recheck_add("other", 3)
+    assert repo.recheck_used_today() == 18
+    assert repo.recheck_used_today("default") == 15
+    assert repo.recheck_used_today("nobody") == 0
+
+
+# --------------------------------------------------------------------------- AI 复核数据层
+def _score(item_id, watch_id, score=80, verdict="值得看"):
+    repo.score_upsert(item_id, watch_id, ScoreResult(score=score, verdict=verdict))
+
+
+def _llm(item_id, watch_id, verdict="watch", confidence=0.8, ai_score=70):
+    repo.score_set_llm(item_id, watch_id, {
+        "verdict": verdict, "confidence": confidence, "ai_score": ai_score,
+        "prompt_version": "hunter-adj-2",
+    })
+
+
+def test_market_competitors_only_same_bucket(fresh_db):
+    watch = _watch()
+    for item_id, price, spec in (("a", 2000, "16+512"), ("b", 1500, "16+256"),
+                                 ("c", 2200, "16+512"), ("self", 2100, "16+512")):
+        repo.item_upsert_card(_card(item_id, price))
+        repo.item_set_spec(item_id, spec)
+        repo.snapshot_add(item_id, watch.id, price, 1)
+    repo.item_mark_sold("c", "已售出", source="manual")
+
+    rows = repo.market_competitors(watch.id, spec_key="16+512", exclude_item_id="self", limit=6)
+    assert [row["item_id"] for row in rows] == ["a"]
+
+
+def test_market_competitors_respects_days(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("old", 1800))
+    repo.item_set_spec("old", "16+512")
+    repo.snapshot_add("old", watch.id, 1800, 1)
+    with repo.db() as conn:
+        conn.execute("UPDATE snapshots SET seen_at = '2020-01-01T00:00:00' WHERE item_id = 'old'")
+    assert repo.market_competitors(watch.id, spec_key="16+512") == []
+
+
+def test_market_competitors_even_spread(fresh_db):
+    watch = _watch()
+    for index in range(20):
+        item_id = f"c{index:02d}"
+        price = 1000 + index * 100
+        repo.item_upsert_card(_card(item_id, price))
+        repo.item_set_spec(item_id, "16+512")
+        repo.snapshot_add(item_id, watch.id, price, 1)
+    rows = repo.market_competitors(watch.id, spec_key="16+512", limit=6)
+    prices = [row["price"] for row in rows]
+    assert len(prices) == 6
+    assert prices[0] == 1000 and prices[-1] == 2900
+
+
+def test_price_track_compresses_drops(fresh_db):
+    repo.item_upsert_card(_card("1001", 2200))
+    with repo.db() as conn:
+        for price, seen in ((2600, "2026-11-01T10:00:00"), (2400, "2026-11-10T10:00:00"),
+                            (2200, "2026-11-20T10:00:00")):
+            conn.execute(
+                "INSERT INTO snapshots(item_id, watch_id, price, want_cnt, seen_at) VALUES (?,?,?,?,?)",
+                ("1001", 1, price, 3, seen),
+            )
+    track = repo.price_track("1001")
+    assert track["samples"] == 3
+    assert track["first_price"] == 2600 and track["current_price"] == 2200
+    assert track["min_price"] == 2200 and track["max_price"] == 2600
+    assert track["drop_count"] == 2 and track["rise_count"] == 0
+    assert track["points"][0]["price"] == 2600
+
+
+def test_price_track_empty(fresh_db):
+    repo.item_upsert_card(_card("1001", 2200))
+    assert repo.price_track("1001")["samples"] == 0
+
+
+def test_price_change_marks_llm_stale_and_same_price_keeps_fresh(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001", 2400))
+    _score("1001", watch.id)
+    _llm("1001", watch.id)
+    assert repo.score_get("1001", watch.id)["llm_stale"] is False
+
+    # 价格没变、只有想要人数变了：不能作废
+    repo.item_upsert_card(ItemCard(item_id="1001", title="vivo X200 Pro 16+512", price=2400,
+                                   seller_id="s1", seller_nick="小明", area="江苏", want_cnt=99))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is False
+
+    repo.item_upsert_card(_card("1001", 2300))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is True
+
+
+def test_detail_change_marks_stale_but_heat_does_not(fresh_db):
+    from hunter.models import ItemDetail
+
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    detail = ItemDetail(item_id="1001", title="vivo X200 Pro 16+512", price=2400,
+                        desc="无拆修，屏幕完好", labels={"成色": "几乎全新"})
+    repo.item_apply_detail(detail)
+    _score("1001", watch.id)
+    _llm("1001", watch.id)
+
+    # 同样的详情 + 热度变化：不作废
+    repo.item_apply_detail(ItemDetail(item_id="1001", title="vivo X200 Pro 16+512", price=2400,
+                                      desc="无拆修，屏幕完好", labels={"成色": "几乎全新"},
+                                      want_cnt=50, browse_cnt=900, collect_cnt=20))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is False
+
+    repo.item_apply_detail(ItemDetail(item_id="1001", title="vivo X200 Pro 16+512", price=2400,
+                                      desc="无拆修，屏幕完好，但换过电池", labels={"成色": "几乎全新"}))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is True
+
+
+def test_seller_credit_change_marks_stale(fresh_db):
+    from hunter.models import SellerInfo
+
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    _score("1001", watch.id)
+    _llm("1001", watch.id)
+    base = dict(seller_id="s1", nick="小明", credit_level=5, credit_text="信用极好",
+                item_count=10, reply_ratio=80, good_ratio=98)
+    repo.seller_upsert(SellerInfo(**base))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is False
+
+    repo.seller_upsert(SellerInfo(**{**base, "item_count": 12}))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is False
+
+    repo.seller_upsert(SellerInfo(**{**base, "credit_text": "信用较差"}))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is True
+
+
+def test_score_set_llm_clears_stale_and_error_keeps_previous(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    _score("1001", watch.id)
+    _llm("1001", watch.id, verdict="buy", confidence=0.9, ai_score=88)
+    repo.llm_mark_stale("1001")
+    assert repo.score_get("1001", watch.id)["llm_stale"] is True
+
+    _llm("1001", watch.id, verdict="watch", confidence=0.7, ai_score=66)
+    row = repo.score_get("1001", watch.id)
+    assert row["llm_stale"] is False and row["llm_verdict"] == "watch"
+
+    # 失败不该把上一份好结论清掉
+    repo.score_set_llm("1001", watch.id, {"error": "HTTP 500"})
+    row = repo.score_get("1001", watch.id)
+    assert row["llm_verdict"] == "watch" and row["llm"]["error"] == "HTTP 500"
+
+
+def test_score_upsert_persists_market_and_shift_marks_stale(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    repo.score_upsert("1001", watch.id, ScoreResult(
+        score=80, verdict="值得看",
+        market=MarketStats(count=5, median=2600, p25=2400, p75=2800, minimum=2200,
+                           maximum=3000, basis="同规格 512G · 5 个样本"),
+    ))
+    _llm("1001", watch.id)
+    row = repo.score_get("1001", watch.id)
+    assert row["market_p75"] == 2800 and row["market_basis"].startswith("同规格")
+
+    # 小幅波动不作废
+    repo.score_upsert("1001", watch.id, ScoreResult(
+        score=80, verdict="值得看", market=MarketStats(count=5, median=2620, p25=2400, p75=2800)))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is False
+
+    # 基准明显漂移 → 旧结论过期
+    repo.score_upsert("1001", watch.id, ScoreResult(
+        score=80, verdict="值得看", market=MarketStats(count=6, median=3000, p25=2400, p75=3200)))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is True
+
+
+def test_items_list_order_ai_and_filters(fresh_db):
+    watch = _watch()
+    plan = (("buy", "buy", 70, 60), ("watch", "watch", 80, 70),
+            ("plain", None, None, 90), ("skip", "skip", 40, 60))
+    for item_id, verdict, ai_score, score in plan:
+        repo.item_upsert_card(_card(item_id, 2000))
+        _score(item_id, watch.id, score=score)
+        if verdict:
+            _llm(item_id, watch.id, verdict=verdict, confidence=0.8, ai_score=ai_score)
+
+    rows = repo.items_list(watch_id=watch.id, order="ai", limit=10)
+    assert [row["item_id"] for row in rows] == ["buy", "watch", "plain", "skip"]
+
+    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="buy")] == ["buy"]
+    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="none")] == ["plain"]
+    assert repo.items_count(watch.id, ai="buy") == 1
+
+    repo.llm_mark_stale("watch")
+    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="stale")] == ["watch"]
+
+    # 冲突：规则分 70 却判 skip；规则分 40 却判 buy
+    repo.item_upsert_card(_card("conflict-a", 2000))
+    _score("conflict-a", watch.id, score=70)
+    _llm("conflict-a", watch.id, verdict="skip")
+    rows = repo.items_list(watch_id=watch.id, ai="conflict", limit=10)
+    assert [row["item_id"] for row in rows] == ["conflict-a"]
+    assert rows[0]["ai_conflict"] is True and "AI 判定放弃" in rows[0]["ai_conflict_reason"]
+
+
+def test_pending_llm_picks_stale_rows(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    _score("1001", watch.id, score=80)
+    _llm("1001", watch.id, verdict="buy")
+    assert repo.scores_pending_llm(watch.id, min_score=60) == []
+
+    repo.llm_mark_stale("1001")
+    pending = repo.scores_pending_llm(watch.id, min_score=60)
+    assert [row["item_id"] for row in pending] == ["1001"]
+
+
+def test_migration_backfills_llm_columns_and_expires_old_prompt(fresh_db):
+    import json
+
+    from hunter.db import init_db
+
+    with repo.db() as conn:
+        conn.execute(
+            """INSERT INTO scores(item_id, watch_id, score, verdict, llm_json, scored_at)
+               VALUES (?,?,?,?,?,?)""",
+            ("legacy", 1, 77, "值得看",
+             json.dumps({"verdict": "buy", "confidence": 0.9, "prompt_version": "hunter-adj-0"}),
+             "2026-11-01T10:00:00"),
+        )
+        # 模拟从旧 prompt 版本升级：只有版本变化的那一次才作废旧结论
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES ('llm_prompt_version', 'hunter-adj-0')"
+        )
+    init_db()
+    row = repo.score_get("legacy", 1)
+    assert row["llm_verdict"] == "buy" and row["llm_confidence"] == 0.9
+    assert row["llm_stale"] is True

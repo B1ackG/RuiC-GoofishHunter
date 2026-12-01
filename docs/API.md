@@ -9,7 +9,8 @@
 
 ```json
 {
-  "total_items": 128, "today_items": 14, "today_runs": 6, "alerts_today": 3,
+  "total_items": 128, "active_items": 120, "sold_items": 8,
+  "today_items": 14, "today_runs": 6, "alerts_today": 3,
   "avg_score": 61.2, "active_watches": 2,
   "by_verdict": {"强烈推荐": 4, "值得看": 12, "观望": 30, "放弃": 8},
   "last_run": {"started_at": "2026-11-15T10:40:00", "status": "ok"},
@@ -51,9 +52,21 @@
 
 ## 商品
 
-`GET /api/items?watch_id=1&min_score=60&search=&limit=40&offset=0&order=score|new|price|discount&feedback=`
+`GET /api/items?watch_id=1&min_score=60&search=&limit=40&offset=0&order=ai|score|new|publish|price|discount&feedback=&include_gone=&ai=buy|watch|skip|none|stale|conflict`
 
-返回 `{"items": [...], "total": 128}`，item 列为商品行 + 评分列：
+- `order=ai`：AI 结论优先（buy > watch > 未复核/过期 > skip），同档按 `ai_score`、规则分、发现时间排序；
+  没有 AI 结论时退化为分数排序。
+- `order=publish`：卖家发布时间优先（`publish_at` 倒序）；没有发布时间的条目用「第一次被发现」的时间兜底。
+  和 `new` 的区别：`new` 按猎手第一次扫到的时间，`publish` 按卖家实际发布时间。
+- `ai=` 筛选：`buy/watch/skip`（仅最新结论）、`none`（没复核）、`stale`（结论过期）、
+  `conflict`（规则分 ≥65 却判 skip，或规则分 <50 却判 buy）。
+
+默认只返回在售商品（`sold_at IS NULL`）；`include_gone=1` 连已售/下架一起返回。
+手动标成「已成交」的商品也算不在售（`sold_reason="已成交"`、`sold_source="feedback"`），
+`feedback=deal` 时会自动按 `include_gone=1` 返回，否则永远是空列表。
+
+返回 `{"items": [...], "total": 120, "hidden": 8}`，`hidden` 是被收起来的已售/下架条数
+（`include_gone=1` 时恒为 0）。item 列为商品行 + 评分列：
 
 ```json
 {
@@ -62,39 +75,122 @@
   "first_seen_at": "...", "last_seen_at": "...", "pics_json": ["url"], "tags_json": ["包邮"],
   "labels_json": {"成色": "几乎全新", "存储容量": "512GB"}, "spec_key": "16+512",
   "want_cnt": 3, "transport_fee": 0, "status": "在线", "link": "https://www.goofish.com/item?id=...",
+  "sold_at": null, "sold_reason": null, "sold_source": null, "status_checked_at": "2026-11-24T10:20:00",
   "feedback": null, "feedback_note": null,
   "score": 82, "verdict": "强烈推荐", "discount_pct": 18.4, "market_median": 2600,
-  "market_count": 9, "flags_json": ["包邮"], "reasons_json": ["比同规格中位价低 18.4%（...）"],
+  "market_count": 9, "flags_json": ["包邮"], "reasons_json": ["比同规格下四分位低 18.4%（...）"],
   "breakdown_json": {"价格": 23.5, "成色": 9.9, "卖家": 5.4, "风险": -2},
   "llm": {"verdict": "buy", "summary": "...", "ask_seller": "..."} | null
 }
 ```
 
+`status` 是详情接口原始文案；`sold_at` 非空表示已售/下架（`sold_reason` 为「已售出 / 已下架」，
+`sold_source` 为 `auto` 自动复核或 `manual` 人工标记）。
+
 注意：数据库列名就是 `pics_json` / `labels_json` / `flags_json` / `reasons_json` / `breakdown_json`，
 但值已经解码成数组/对象（不是字符串）。
 
-`GET /api/items/{item_id}` → `{"item": {...}, "scores": [...], "snapshots": [...], "seller": {...}}`
+`GET /api/items/{item_id}?watch_id=1` →
+`{"item": {...}, "scores": [...], "selected_score": {...}, "snapshots": [...], "seller": {...},
+"messages": [...], "followups": [...], "market": {...}, "price_track": {...},
+"competitors": [...], "prompt_version": "hunter-adj-3"}`
 
-`scores[]` 每项：`{"watch_id", "score", "verdict", "market_median", "market_p25", "market_count",
-"discount_pct", "breakdown_json", "flags_json", "reasons_json", "llm_json", "llm"}`。
+- `selected_score`：传 `watch_id` 时取该关注下的评分；该关注没给这条打过分则为 `null`
+  （不会退回别的关注）。不传时取分数最高的那条。
+- `market` / `competitors` 都基于 `selected_score`；`selected_score=null` 时分别为 `null` 和 `[]`。
+- `followups`：该商品在选中关注下的「卖家回复 ↔ AI 再判断」对话，按时间正序。
+- `price_track`：`{"samples","first_price","current_price","min_price","max_price","drop_count",
+  "rise_count","list_days","want_from","want_to","points":[{"day","price"}]}`。
+- `competitors`：同规格、近 30 天在售的竞品明细（最多 6 条），字段同商品行；只用于 AI 参照，
+  不参与规则分。
+
+`scores[]` 每项：`{"watch_id", "score", "verdict", "market_median", "market_p25", "market_p75",
+"market_min", "market_max", "market_basis", "market_count", "discount_pct", "breakdown_json",
+"flags_json", "reasons_json", "llm_json", "llm", "llm_verdict", "llm_confidence", "llm_ai_score",
+"llm_stale", "llm_at"}`。
+
+`llm_stale=true` 表示价格/描述/成色/卖家信息变过，旧结论不可靠；`prompt_version` 与
+`/api/health` 不一致时也视为旧版结论。
 
 `POST /api/items/{item_id}/feedback` body `{"feedback": "good|bad|deal|", "note": ""}`。
+标 `deal` 会同时把商品收起（`sold_source="feedback"`）；改成其它值或清空会恢复在售，
+但平台已经判定已售/下架的不受影响。
+
+`POST /api/items/{item_id}/status` body `{"sold": true, "reason": "已售出"}` — 人工标记已售 / 恢复在售
+（`sold=false` 时无条件清除标记；若原本标的是「已成交」，反馈也一并清掉）。
+
+`POST /api/items/{item_id}/adjudicate?watch_id=1` → `{"llm": {...}, "watch_id": 1}`
+
+手动让 AI 复核这一条（默认模式）。不带 `watch_id` 时取该商品分数最高的那条评分。
+prompt 会带上同规格竞品、价格轨迹、热度、卖家完整画像和规则分构成；
+`llm_vision_enabled=1` 时还会下载最多 `llm_max_images` 张实拍图，以 OpenAI 兼容的
+`image_url`（data URL）一起发送。模型不支持图片（HTTP 400/422）时自动退回纯文字，
+响应里 `llm.vision_fallback=true` 且 `images_used=0`。
+AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会以 `llm.error` 返回（HTTP 200），
+前端展示错误但不会丢失已有结论。
+
+`POST /api/items/{item_id}/followup` body `{"text": "卖家回复原文", "watch_id": 1}` →
+`{"llm": {...}, "watch_id": 1, "followups": [...]}`
+
+把卖家在闲鱼里的回复交给 AI，结合上一轮结论、竞品、实拍图和历史对话重新判断；
+只读分析，不会给卖家发任何消息。`text` 1–2000 字；成功后有合法 verdict 时才覆盖原评分，
+失败会保留旧结论并把错误写进对话。对话存在 `ai_followups` 表，详情接口按关注返回。
+
+`POST /api/items/{item_id}/contact` body
+`{"text": "想问卖家的话", "request_id": "<uuid>", "watch_id": 1}`
+
+给卖家发一句话（本项目唯一的写操作，默认关闭）。前端在详情抽屉里做「预览可编辑 + 二次确认」，
+确认后才调用；`request_id` 为幂等键，同一请求重放不会发出第二条。后端用已登录的浏览器打开
+`https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}`，填入文字、点发送并回读确认；
+失败不自动重试。每次尝试（成功/失败/被拦）都会写入 `messages` 表。
+
+- 需要先在设置里把 `contact_enabled` 打开，否则 403 `disabled`。
+- 错误码：`403 disabled` · `409 busy`（正在发送/正在扫描） · `404 item_missing` ·
+  `400 no_seller|empty|too_long` · `401 login` · `429 risk`（风控冷却中） ·
+  `502 no_input|click_failed` · `504 timeout`。
+- 回读没确认到消息时返回 HTTP 200 + `{"ok": false, "code": "unconfirmed"}`：
+  **消息可能已经发出去了**，前端提示去闲鱼确认，不要重试。
+- 成功返回 `{"ok": true, "message": {...}}`；重复 `request_id` 返回 `duplicate: true`，不重复发送。
+
+`GET /api/items/{item_id}` 附带 `messages`：该商品最近 5 条发送记录
+（`status = sent|unconfirmed|failed|blocked`、`reason`、`created_at` 等）。
+
+`POST /api/items/review` body `{"item_ids": ["1094..."], "limit": 8}`
+
+手动批量 AI 复核当前列表：只挑「没结论或结论过期」的条目，一批最多 12 条（默认 8），
+逐条调用大模型并写回结论，完成后通过 `/api/events` 推送 `items_changed`。
+不访问闲鱼；无 Key 时返回 400。返回 `{"started": true, "queued": 4}`；
+全部都有最新结论时返回 `{"started": false, "queued": 0, "reason": "..."}`。
+
+`POST /api/items/recheck?limit=15` → `{"started": true, "queued": 15, "remaining": 45}`
+
+后台复核在售状态。单批默认 15 条（上限 15），每账号每日默认 60 条
+（`recheck_batch_limit` / `recheck_daily_budget`），已复核过的 12 小时内不会重复计入。
+有扫描在跑或上一次复核未结束时返回 409；当日额度用完返回 429。
+这样避免连着点把几百条详情一次性打出去。完成后通过 `/api/events` 推送 `items_changed`。
 
 ## 运行 / 账号 / 设置
 
 - `GET /api/runs?limit=30` → `[{"id","watch_id","watch_name","keyword","started_at","finished_at","found","new_items","scored","alerted","status","error","stats"}]`
-- `GET /api/accounts` → `[{"id","name","status","last_ok_at","last_error","logged_in","has_state"}]`
+- `GET /api/accounts` → `[{"id","name","status","last_ok_at","last_error","logged_in","has_state","risk_strikes","cooldown_remaining"}]`
 - `POST /api/accounts/{name}/login` → 打开扫码窗口，返回 `{"started": true}`
 - `GET /api/accounts/{name}/status` → `{"pending": bool, "logged_in": bool, "detail": "..."}`
 - `POST /api/accounts/{name}/import` body `{"path": "/abs/path.json"}`
-- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）
+- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才每轮自动复核；`contact_enabled="0"` 时禁止发消息
+- `llm_gate_alerts="1"`：AI 判定放弃（置信度 ≥0.6）的条目不推送；没复核/过期/低置信度照推
+- `llm_competitor_n`：每次复核带几条同规格竞品进 prompt（1–8，默认 6）
+- `llm_vision_enabled="1"`：是否把实拍图发给多模态模型；`llm_max_images` 控制张数（0–5，默认 3）
+- `recheck_batch_limit="15"` / `recheck_daily_budget="60"`：手动复核单批与每日额度
 - `PUT /api/settings` body `{"values": {...}}`
 - `GET /api/sellers/{seller_id}`
-- `GET /api/health`
+- `GET /api/health` → 另含 `pid`、`restarting`
+- `POST /api/system/restart` → `{"ok": true, "restarting": true}`，关掉当前进程再拉起新的 `hunter serve`（改过 Python 后用这个）
 
 ## 实时日志
 
 `GET /api/events` → SSE，`data: {"ts":"10:41:02","level":"info|ok|warn|error|score","msg":"...","watch":"...","run":3,"score":82}`
+
+商品库会在收到 `items_changed: true` 的事件后自动刷新（在售复核完成、扫描归档了已售商品时会带这个字段）。
 
 EventSource 会自动重连；页面打开后先补发最近 50 条。
 

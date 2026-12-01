@@ -88,10 +88,10 @@ class Runtime:
             # 有头模式下把窗口最小化，抓取在后台进行、不抢占屏幕
             minimize_browser=_env_bool("HUNTER_MINIMIZE", True),
             browser_channel=channel,
-            call_interval=float(os.getenv("HUNTER_CALL_INTERVAL", "0.35")),
-            detail_concurrency=max(1, _env_int("HUNTER_DETAIL_CONCURRENCY", 3)),
-            default_interval_sec=max(60, _env_int("HUNTER_DEFAULT_INTERVAL", 300)),
-            detail_ttl_hours=max(1, _env_int("HUNTER_DETAIL_TTL_HOURS", 6)),
+            call_interval=float(os.getenv("HUNTER_CALL_INTERVAL", "1.2")),
+            detail_concurrency=max(1, _env_int("HUNTER_DETAIL_CONCURRENCY", 1)),
+            default_interval_sec=max(60, _env_int("HUNTER_DEFAULT_INTERVAL", 900)),
+            detail_ttl_hours=max(1, _env_int("HUNTER_DETAIL_TTL_HOURS", 24)),
             proxy=os.getenv("HUNTER_PROXY", "").strip(),
             cooldown_sec=max(60, _env_int("HUNTER_COOLDOWN", 900)),
         )

@@ -20,3 +20,6 @@ xianyu_state.json
 *.cookies.json
 hunter.db*
 logs/
+
+# Added by Assistant staging review
+*.md

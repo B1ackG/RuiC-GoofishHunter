@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { getHealth } from '../api'
+import { getHealth, restartService, waitUntilHealthy } from '../api'
+import { toast } from '../lib/toast'
 import { useAsyncData } from '../lib/useAsync'
 import Icon from './Icon.vue'
 
@@ -20,6 +21,27 @@ const dataDir = computed(() => {
   const dir = health.data.value?.data_dir ?? ''
   return dir.replace(/^\/Users\/[^/]+/, '~')
 })
+
+const restarting = ref(false)
+
+async function restartHunter(): Promise<void> {
+  if (restarting.value) return
+  restarting.value = true
+  toast.info('正在重启服务…')
+  try {
+    await restartService()
+  } catch {
+    // 进程已经在关
+  }
+  const ok = await waitUntilHealthy()
+  if (ok) {
+    toast.success('服务已重启')
+    window.location.reload()
+    return
+  }
+  restarting.value = false
+  toast.error('重启超时，到终端里看一眼')
+}
 
 let timer = 0
 onMounted(() => {
@@ -89,6 +111,15 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <p class="mt-1.5 truncate text-[10px] leading-4 text-muted" :title="health.data.value?.data_dir ?? ''">
           {{ online ? dataDir : '先启动 hunter（127.0.0.1:7801）' }}
         </p>
+        <button
+          type="button"
+          class="mt-2 inline-flex h-7 w-full items-center justify-center gap-1 rounded-[8px] border border-line bg-paper text-[10.5px] text-ink-2 transition-colors hover:bg-paper-2 hover:text-ink disabled:opacity-50"
+          :disabled="restarting || !online"
+          @click="restartHunter"
+        >
+          <Icon :name="restarting ? 'loader' : 'refresh'" :size="11" :class="restarting ? 'spin' : ''" />
+          {{ restarting ? '正在重启…' : '重启服务' }}
+        </button>
       </div>
     </div>
   </aside>

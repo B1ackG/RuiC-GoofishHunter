@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -24,7 +25,10 @@ from hunter.login import check_login, interactive_login
 from hunter.models import Watch, now_iso
 from hunter.pipeline import Pipeline
 from hunter.scheduler import Scheduler
+from hunter.scoring import llm
 from hunter.scoring.market import build_market
+from hunter.scoring.rules import title_hits_keyword
+from hunter.web import control
 
 HUB = BrowserHub()
 PIPELINE = Pipeline(HUB)
@@ -37,10 +41,8 @@ async def lifespan(app: FastAPI):
     init_db()
     PATHS.ensure()
     interrupted = repo.runs_mark_interrupted()
-    # 上次退出时账号还在风控冷却里：重启后先静默 5 分钟，别一启动就继续撞网关
-    for account in repo.accounts_list():
-        if account.get("status") == "risk":
-            HUB.start_cooldown(account["name"], 300)
+    # 上次退出时的风控冷却落过库：只恢复还没过期的，过期了不加时
+    repo.restore_runtime_cooldowns(HUB.start_cooldown)
     await SCHEDULER.start()
     BUS.emit("info", f"闲鱼猎手启动，数据目录 {PATHS.data}")
     if interrupted:
@@ -81,6 +83,7 @@ class WatchPatch(BaseModel):
     max_price: Optional[float] = None
     min_score: Optional[int] = Field(default=None, ge=0, le=100)
     interval_sec: Optional[int] = Field(default=None, ge=60, le=86400)
+    enabled: Optional[bool] = None
     use_llm: Optional[bool] = None
     notify: Optional[bool] = None
     note: Optional[str] = None
@@ -89,6 +92,27 @@ class WatchPatch(BaseModel):
 class FeedbackIn(BaseModel):
     feedback: str = Field(pattern="^(good|bad|deal|)$")
     note: str = ""
+
+
+class ItemStatusIn(BaseModel):
+    sold: bool = True
+    reason: str = ""
+
+
+class ContactIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    request_id: str = Field(default="", max_length=64)
+    watch_id: Optional[int] = None
+
+
+class ReviewIn(BaseModel):
+    item_ids: list[str] = Field(default_factory=list, max_length=200)
+    limit: int = Field(default=8, ge=1, le=12)
+
+
+class FollowupIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    watch_id: Optional[int] = None
 
 
 class SettingsIn(BaseModel):
@@ -102,10 +126,24 @@ async def health():
         "ok": True,
         "version": __version__,
         "time": now_iso(),
+        "pid": os.getpid(),
+        "restarting": control.is_restarting(),
         "data_dir": str(PATHS.data),
         "headless": RUNTIME.headless,
         "browser": RUNTIME.browser_channel,
+        "contact": repo.settings_get("contact_enabled", "0") == "1",
+        "prompt_version": llm.PROMPT_VERSION,
     }
+
+
+@app.post("/api/system/restart")
+async def restart_service(request: Request):
+    """关掉当前进程并拉起新的 serve，用来加载刚改过的 Python 代码。"""
+    port = request.url.port or RUNTIME.port
+    if control.mark_restarting():
+        BUS.emit("warn", "正在重启服务，大约两秒后回来")
+        asyncio.create_task(control.perform_restart(port=int(port)))
+    return {"ok": True, "restarting": True}
 
 
 @app.get("/api/overview")
@@ -122,7 +160,7 @@ async def list_watches():
     watches = []
     for watch in repo.watch_list():
         data = watch.__dict__.copy()
-        data["item_count"] = repo.items_count(watch.id)
+        data["item_count"] = repo.items_count(watch.id, include_gone=False)
         runs = [run for run in repo.runs_list(50) if run["watch_id"] == watch.id]
         data["last_run"] = runs[0] if runs else None
         watches.append(data)
@@ -141,7 +179,9 @@ async def create_watch(payload: WatchIn):
 async def patch_watch(watch_id: int, payload: WatchPatch):
     if repo.watch_get(watch_id) is None:
         raise HTTPException(404, "关注不存在")
-    fields = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+    # exclude_unset：没传的字段不动。False / 0 / "" / None 都要写库，
+    # 否则关掉开关、清空价格会看起来像「改了没保存」。
+    fields = payload.model_dump(exclude_unset=True)
     repo.watch_update(watch_id, fields)
     watch = repo.watch_get(watch_id)
     return watch.__dict__ if watch else {}
@@ -171,12 +211,60 @@ async def list_items(
     offset: int = 0,
     order: str = "score",
     feedback: str = "",
+    include_gone: bool = False,
+    ai: str = "",
 ):
+    # 「已成交」的商品会被收起，筛它的时候必须把它们放出来，否则永远是空列表
+    if feedback == "deal":
+        include_gone = True
     items = repo.items_list(
         watch_id=watch_id, min_score=min_score, search=search,
         limit=limit, offset=offset, order=order, feedback=feedback,
+        include_gone=include_gone, ai=ai,
     )
-    return {"items": items, "total": repo.items_count(watch_id)}
+    total = repo.items_count(
+        watch_id, min_score=min_score, search=search, feedback=feedback,
+        include_gone=include_gone, ai=ai,
+    )
+    hidden = 0
+    if not include_gone:
+        # 让界面能说清「有几条已售/下架被收起来了」，而不是无声消失
+        hidden = repo.items_count(
+            watch_id, min_score=min_score, search=search, feedback=feedback,
+            include_gone=True, ai=ai,
+        ) - total
+    return {"items": items, "total": total, "hidden": max(0, hidden)}
+
+
+@app.post("/api/items/review")
+async def review_items(payload: ReviewIn):
+    """手动批量 AI 复核：只处理没结论/结论过期的，一批最多 12 条。"""
+    result = await PIPELINE.adjudicate_batch(payload.item_ids, limit=payload.limit)
+    if result.get("error"):
+        raise HTTPException(400, result["error"])
+    return result
+
+
+@app.post("/api/items/recheck")
+async def recheck_items(limit: Optional[int] = Query(default=None, ge=1, le=200)):
+    """手动复核在售状态：单批与每日都有额度，避免连着点把账号打进风控。"""
+    settings = repo.settings_all()
+    batch_cap = max(1, int(settings.get("recheck_batch_limit") or 15))
+    daily = max(0, int(settings.get("recheck_daily_budget") or 60))
+    used = repo.recheck_used_today()
+    remaining = max(0, daily - used)
+    if remaining <= 0:
+        raise HTTPException(429, f"今天的在售复核额度已用完（{daily} 条），明天再试")
+    if PIPELINE.is_running():
+        raise HTTPException(409, "有一轮扫描正在跑，等它结束再复核，避免同时打网关")
+    if PIPELINE.is_sweeping():
+        raise HTTPException(409, "上一次复核还没结束，稍等")
+    cool_left = PIPELINE.cooldown_left()
+    if cool_left > 0:
+        raise HTTPException(429, f"风控冷却中，还需约 {int(cool_left // 60) + 1} 分钟")
+    batch = min(limit or batch_cap, batch_cap, remaining)
+    asyncio.create_task(PIPELINE.recheck_status(limit=batch))
+    return {"started": True, "queued": batch, "remaining": remaining - batch}
 
 
 @app.get("/api/items/{item_id}")
@@ -199,13 +287,46 @@ async def get_item(item_id: str, watch_id: Optional[int] = None):
                 entry["llm"] = json.loads(entry["llm_json"])
             except json.JSONDecodeError:
                 entry["llm"] = None
+        entry["llm_stale"] = bool(entry.get("llm_stale"))
         scores.append(entry)
     seller = repo.seller_get(item.get("seller_id") or "")
+    selected = None
+    if watch_id is not None:
+        selected = next((row for row in scores if row.get("watch_id") == watch_id), None)
+    elif scores:
+        selected = scores[0]
+    market = None
+    competitors: list[dict] = []
+    followups: list[dict] = []
+    if selected:
+        market = {
+            "count": selected.get("market_count"),
+            "median": selected.get("market_median"),
+            "p25": selected.get("market_p25"),
+            "p75": selected.get("market_p75"),
+            "min": selected.get("market_min"),
+            "max": selected.get("market_max"),
+            "basis": selected.get("market_basis") or "",
+        }
+        competitors = repo.market_competitors(
+            int(selected["watch_id"]),
+            spec_key=selected.get("spec_key") or item.get("spec_key") or "",
+            exclude_item_id=item_id,
+            limit=6,
+        )
+        followups = repo.followups_for_item(item_id, int(selected["watch_id"]))
     return {
         "item": item,
         "scores": scores,
+        "selected_score": selected,
         "snapshots": repo.snapshot_series(item_id),
         "seller": seller,
+        "messages": repo.messages_for_item(item_id, limit=5),
+        "market": market,
+        "price_track": repo.price_track(item_id),
+        "competitors": competitors,
+        "followups": followups,
+        "prompt_version": llm.PROMPT_VERSION,
     }
 
 
@@ -215,6 +336,72 @@ async def item_feedback(item_id: str, payload: FeedbackIn):
         raise HTTPException(404, "商品不存在")
     repo.item_set_feedback(item_id, payload.feedback, payload.note)
     return {"ok": True}
+
+
+@app.post("/api/items/{item_id}/status")
+async def item_status(item_id: str, payload: ItemStatusIn):
+    """人工标记已售 / 恢复在售：平台状态没及时更新时，给用户一个直接手段。"""
+    item = repo.item_get(item_id)
+    if item is None:
+        raise HTTPException(404, "商品不存在")
+    if payload.sold:
+        repo.item_mark_sold(item_id, payload.reason or "已售出", source="manual")
+    else:
+        repo.item_mark_active(item_id)
+        # 恢复在售 = 之前那句「已成交」也不再成立，顺手清掉，避免列表里带着成交标签乱跑
+        if item.get("feedback") == "deal":
+            repo.item_set_feedback(item_id, "", item.get("feedback_note") or "")
+    return {"ok": True, "sold": payload.sold}
+
+
+@app.post("/api/items/{item_id}/adjudicate")
+async def item_adjudicate(item_id: str, watch_id: Optional[int] = None):
+    """手动让 AI 复核这一条（纯手动模式的主入口）。"""
+    result = await PIPELINE.adjudicate_item(item_id, watch_id)
+    if result.get("error"):
+        raise HTTPException(400, result["error"])
+    return result
+
+
+@app.post("/api/items/{item_id}/followup")
+async def item_followup(item_id: str, payload: FollowupIn):
+    """把卖家回复交给 AI，结合历史与实拍图重新判断；只读分析，不发消息。"""
+    result = await PIPELINE.adjudicate_followup(item_id, payload.text, payload.watch_id)
+    if result.get("error"):
+        raise HTTPException(400, result["error"])
+    return result
+
+
+CONTACT_STATUS = {
+    "disabled": 403,
+    "busy": 409,
+    "item_missing": 404,
+    "no_seller": 400,
+    "empty": 400,
+    "too_long": 400,
+    "login": 401,
+    "risk": 429,
+    "no_input": 502,
+    "click_failed": 502,
+    "timeout": 504,
+}
+
+
+@app.post("/api/items/{item_id}/contact")
+async def item_contact(item_id: str, payload: ContactIn):
+    """给卖家发一句话（写操作）：一次点击只发一次，失败不自动重试。"""
+    result = await PIPELINE.send_message(
+        item_id, payload.text, request_id=payload.request_id, watch_id=payload.watch_id
+    )
+    if result.get("ok"):
+        return result
+    if result.get("code") == "unconfirmed":
+        # 可能已经发出去了：200 + ok:false，让用户去闲鱼确认，别重试
+        return result
+    raise HTTPException(
+        CONTACT_STATUS.get(result.get("code") or "timeout", 502),
+        result.get("error") or "发送失败",
+    )
 
 
 # --------------------------------------------------------------------------- 卖家 / 运行
@@ -240,6 +427,8 @@ async def list_accounts():
             **account,
             "logged_in": account.get("status") == "ok",
             "has_state": (PATHS.states / f"{account['name']}.json").exists(),
+            "risk_strikes": int(account.get("risk_strikes") or 0),
+            "cooldown_remaining": repo.account_cooldown_remaining(account["name"]),
         }
         for account in accounts
     ]
@@ -248,13 +437,25 @@ async def list_accounts():
 @app.post("/api/accounts/{name}/login")
 async def start_login(name: str):
     repo.account_ensure(name)
-    if name in LOGIN_TASKS and not LOGIN_TASKS[name].done():
-        return {"started": False, "reason": "已有登录窗口在等待"}
+    old = LOGIN_TASKS.get(name)
+    if old and not old.done():
+        # 用户关掉窗口后再点一次：取消上一轮空等，重新弹出
+        old.cancel()
+        try:
+            await old
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
 
     async def runner():
         # 扫码会重建上下文；等正在跑的那轮扫描结束再换，避免页面被互相关掉
-        async with HUB.session_lock(name):
-            result = await interactive_login(HUB, name)
+        try:
+            async with HUB.session_lock(name):
+                result = await interactive_login(HUB, name)
+        except asyncio.CancelledError:
+            BUS.emit("info", f"已取消上一轮登录等待（{name}）", account=name)
+            raise
         account = repo.account_get_by_name(name)
         if account:
             repo.account_set_status(account["id"], "ok" if result.get("ok") else "expired",
@@ -306,7 +507,11 @@ async def preview(payload: WatchIn):
         cards = await api.search_page(query, 1)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"试抓失败：{exc}") from exc
-    prices = [(card.price, "") for card in cards if card.price]
+    prices = [
+        (card.price, "")
+        for card in cards
+        if card.price and title_hits_keyword(card.title or "", payload.keyword, payload.note)
+    ]
     market = build_market(prices, item_spec="", min_samples=1)
     return {
         "count": len(cards),

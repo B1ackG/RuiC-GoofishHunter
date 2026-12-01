@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS accounts (
     status      TEXT NOT NULL DEFAULT 'unknown',   -- ok | expired | risk | unknown
     last_ok_at  TEXT,
     last_error  TEXT,
+    -- 风控退避：连击次数越多，冷却越久（15m → 1h → 4h → 12h），重启后仍生效
+    risk_strikes    INTEGER NOT NULL DEFAULT 0,
+    risk_at         TEXT,
+    cooldown_until  TEXT,
     created_at  TEXT NOT NULL
 );
 
@@ -69,6 +73,11 @@ CREATE TABLE IF NOT EXISTS items (
     collect_cnt    INTEGER,
     transport_fee  REAL,
     status         TEXT DEFAULT '',
+    -- 在售状态：sold_at 非空 = 已售/下架，默认不再出现在商品库里
+    sold_at          TEXT,
+    sold_reason      TEXT,
+    sold_source      TEXT,      -- auto | manual
+    status_checked_at TEXT,
     detail_json    TEXT,
     detail_at      TEXT,
     link           TEXT DEFAULT '',
@@ -95,6 +104,11 @@ CREATE TABLE IF NOT EXISTS scores (
     verdict        TEXT NOT NULL,
     market_median  REAL,
     market_p25     REAL,
+    -- 手动复核/AI prompt 需要完整市场口径，不能只存中位价
+    market_p75     REAL,
+    market_min     REAL,
+    market_max     REAL,
+    market_basis   TEXT DEFAULT '',
     market_count   INTEGER DEFAULT 0,
     discount_pct   REAL,
     spec_key       TEXT DEFAULT '',
@@ -102,10 +116,19 @@ CREATE TABLE IF NOT EXISTS scores (
     flags_json     TEXT DEFAULT '[]',
     reasons_json   TEXT DEFAULT '[]',
     llm_json       TEXT,
+    -- AI 结论的派生列：排序/筛选/告警门控都读这里，不去解析 JSON
+    llm_error      TEXT DEFAULT '',
+    llm_verdict    TEXT,                    -- buy | watch | skip；无结论为 NULL
+    llm_confidence REAL,
+    llm_ai_score   INTEGER,                 -- 0-100，用于细分排序，可空
+    llm_stale      INTEGER NOT NULL DEFAULT 0,  -- 1 = 输入已变，结论过期
+    llm_at         TEXT,
+    llm_input_hash TEXT DEFAULT '',         -- 仅审计，不参与失效判断
     scored_at      TEXT NOT NULL,
     PRIMARY KEY (item_id, watch_id)
 );
 CREATE INDEX IF NOT EXISTS idx_scores_watch ON scores(watch_id, score DESC);
+-- idx_scores_llm 放在 _migrate 里建：老库执行 SCHEMA 时还没有 llm_stale 列
 
 CREATE TABLE IF NOT EXISTS sellers (
     seller_id    TEXT PRIMARY KEY,
@@ -158,6 +181,52 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- 手动「复核在售」的用量流水：用来做每日预算，避免连着点几百条详情
+CREATE TABLE IF NOT EXISTS recheck_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    account    TEXT NOT NULL DEFAULT '',
+    items      INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recheck_created ON recheck_events(created_at DESC);
+
+-- 卖家回复对话：用户把闲鱼聊天里的回复粘进来，AI 结合上下文重新判断
+CREATE TABLE IF NOT EXISTS ai_followups (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id      TEXT NOT NULL,
+    watch_id     INTEGER,
+    role         TEXT NOT NULL,          -- seller | ai
+    text         TEXT NOT NULL DEFAULT '',
+    payload_json TEXT DEFAULT '{}',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_followup_item
+    ON ai_followups(item_id, watch_id, created_at);
+
+-- 发给卖家的审计：这是本项目唯一的写操作，每次尝试都留痕
+CREATE TABLE IF NOT EXISTS messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id  TEXT,
+    item_id     TEXT NOT NULL,
+    account     TEXT NOT NULL DEFAULT '',
+    seller_id   TEXT DEFAULT '',
+    seller_nick TEXT DEFAULT '',
+    text        TEXT NOT NULL,
+    status      TEXT NOT NULL,          -- sent | unconfirmed | failed | blocked
+    reason      TEXT DEFAULT '',        -- disabled|busy|item_missing|no_seller|login|risk|
+                                        -- no_input|click_failed|readback_failed|timeout|duplicate
+    chat_url    TEXT DEFAULT '',
+    mode        TEXT DEFAULT '',        -- mobile | desktop
+    waited_ms   INTEGER DEFAULT 0,
+    screenshot  TEXT DEFAULT '',
+    raw_json    TEXT DEFAULT '{}',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_item ON messages(item_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
+-- SQLite 的唯一索引允许多个 NULL，所以不用部分索引
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_req ON messages(request_id);
 """
 
 DEFAULT_SETTINGS = {
@@ -170,12 +239,25 @@ DEFAULT_SETTINGS = {
     "wecom_url": "",
     "quiet_hours": "23:30-08:00",   # 静默时段，只收不发（日报除外）
     "llm_enabled": "1",
+    "llm_auto": "0",                # 0=纯手动（详情里单条复核），1=每轮自动复核头部候选
     "llm_base_url": "https://api.deepseek.com",
     "llm_model": "deepseek-flash",
     "llm_api_key": "",
     "llm_top_n": "8",               # 每轮最多让 LLM 复核前 N 个
+    "llm_gate_alerts": "1",         # AI 判 skip（置信度≥0.6）时不推送，只拦这一类
+    "llm_competitor_n": "6",        # prompt 里带几条同规格竞品（1-8）
+    "llm_vision_enabled": "1",      # 是否把商品实拍图一起发给多模态模型
+    "llm_max_images": "3",          # 每次最多带几张图（0-5）
     "digest_enabled": "1",
     "min_samples": "4",             # 市场统计最少样本数
+    "status_check_budget": "8",     # 每轮最多复核多少条在售状态
+    "status_check_ttl_hours": "12", # 同一条商品多久之后才重新复核
+    "recheck_batch_limit": "15",    # 手动「复核在售」单批上限
+    "recheck_daily_budget": "60",   # 手动「复核在售」每日总条数上限
+    "contact_enabled": "0",         # 给卖家发消息的总开关（写操作，默认关）
+    "contact_pace_sec": "4",        # 点击发送前的软节流（秒）
+    "contact_desktop_fallback": "0",# 移动端 H5 不可用时，是否允许拉起可见桌面窗
+    "contact_max_len": "500",       # 单条话术上限
 }
 
 
@@ -197,6 +279,40 @@ def db() -> Iterator[sqlite3.Connection]:
         yield conn
     finally:
         conn.close()
+
+
+def _add_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    """轻量迁移：只补缺失的列，已有数据不动。"""
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for name, ddl in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
+def _backfill_sold_status(conn: sqlite3.Connection) -> int:
+    """老数据里状态已经是「卖掉了」但 sold_at 为空的，一次性补上已售标记。
+
+    只跑一次：之后用户手动恢复在售，不会被每次启动重新标回去。
+    """
+    done = conn.execute(
+        "SELECT 1 FROM settings WHERE key = 'sold_status_backfill_v1'"
+    ).fetchone()
+    if done:
+        return 0
+    cursor = conn.execute(
+        """UPDATE items
+              SET sold_at = COALESCE(sold_at, status_checked_at,
+                                     strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+                  sold_reason = COALESCE(sold_reason, '已售出'),
+                  sold_source = COALESCE(sold_source, 'auto')
+            WHERE sold_at IS NULL
+              AND (status LIKE '%卖掉了%' OR status LIKE '%卖掉%'
+                   OR status LIKE '%已售罄%' OR status LIKE '%售罄%')"""
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('sold_status_backfill_v1', '1')"
+    )
+    return int(cursor.rowcount)
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -223,6 +339,104 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 FROM alerts_legacy;
             DROP TABLE alerts_legacy;
             """
+        )
+
+    # 在售状态复核（v0.2）：老库里 items 没有这几列，补上之后默认都算「在售」。
+    _add_columns(
+        conn,
+        "items",
+        {
+            "sold_at": "TEXT",
+            "sold_reason": "TEXT",
+            "sold_source": "TEXT",
+            "status_checked_at": "TEXT",
+        },
+    )
+    # 索引必须放在补列之后：老库执行 SCHEMA 时还没有 sold_at 这一列
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_sold ON items(sold_at)")
+
+    # 风控退避（v0.4）：冷却时长与连击次数落库，重启后不重置
+    _add_columns(
+        conn,
+        "accounts",
+        {
+            "risk_strikes": "INTEGER NOT NULL DEFAULT 0",
+            "risk_at": "TEXT",
+            "cooldown_until": "TEXT",
+        },
+    )
+
+    # 「已成交」反馈从 v0.2 起等同于不在售：存量只补一次，已经有 sold_at 的不动
+    conn.execute(
+        """UPDATE items
+              SET sold_at = COALESCE(sold_at, feedback_at,
+                                     strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+                  sold_reason = COALESCE(sold_reason, '已成交'),
+                  sold_source = COALESCE(sold_source, 'feedback')
+            WHERE feedback = 'deal' AND sold_at IS NULL"""
+    )
+    _backfill_sold_status(conn)
+
+    # AI 复核 v2：市场口径与结论派生列。老库补列后，先用 llm_json 回填，再按 prompt 版本作废旧结论。
+    _add_columns(
+        conn,
+        "scores",
+        {
+            "market_p75": "REAL",
+            "market_min": "REAL",
+            "market_max": "REAL",
+            "market_basis": "TEXT DEFAULT ''",
+            "llm_error": "TEXT DEFAULT ''",
+            "llm_verdict": "TEXT",
+            "llm_confidence": "REAL",
+            "llm_ai_score": "INTEGER",
+            "llm_stale": "INTEGER NOT NULL DEFAULT 0",
+            "llm_at": "TEXT",
+            "llm_input_hash": "TEXT DEFAULT ''",
+        },
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scores_llm "
+        "ON scores(watch_id, llm_stale, llm_verdict, llm_ai_score DESC)"
+    )
+    # 只回填一次：已经有派生值的行不动，避免每次启动覆盖人工修正
+    conn.execute(
+        """UPDATE scores
+              SET llm_verdict    = json_extract(llm_json, '$.verdict'),
+                  llm_confidence = json_extract(llm_json, '$.confidence'),
+                  llm_ai_score   = CAST(json_extract(llm_json, '$.ai_score') AS INTEGER),
+                  llm_at         = COALESCE(llm_at, scored_at)
+            WHERE llm_json IS NOT NULL AND json_valid(llm_json) AND llm_verdict IS NULL
+              AND json_extract(llm_json, '$.verdict') IN ('buy', 'watch', 'skip')"""
+    )
+    conn.execute(
+        """UPDATE scores
+              SET llm_error = json_extract(llm_json, '$.error')
+            WHERE llm_json IS NOT NULL AND json_valid(llm_json)
+              AND COALESCE(llm_error, '') = ''
+              AND json_extract(llm_json, '$.error') IS NOT NULL"""
+    )
+    # 函数内 import：避免 db -> llm -> httpx 的模块加载链拖慢 CLI 启动
+    from hunter.scoring.llm import PROMPT_VERSION
+
+    # 只在「prompt 版本切换」的那一次作废旧结论。
+    # 不能每次启动都跑：刚写入但没带 prompt_version 的结论会被误标。
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'llm_prompt_version'"
+    ).fetchone()
+    migrated_version = (row["value"] if row else "") or ""
+    if migrated_version != PROMPT_VERSION:
+        conn.execute(
+            """UPDATE scores
+                  SET llm_stale = 1
+                WHERE llm_json IS NOT NULL AND json_valid(llm_json) AND llm_verdict IS NOT NULL
+                  AND COALESCE(json_extract(llm_json, '$.prompt_version'), '') <> ?""",
+            (PROMPT_VERSION,),
+        )
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES ('llm_prompt_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (PROMPT_VERSION,),
         )
 
 

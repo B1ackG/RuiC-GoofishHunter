@@ -2,8 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  EVENTS_URL,
   getItems,
   getWatches,
+  recheckItems,
+  reviewItems,
   setFeedback,
   type FeedbackValue,
   type ItemRow,
@@ -11,7 +14,18 @@ import {
   type Watch,
 } from '../api'
 import { useAsyncData, errorMessage } from '../lib/useAsync'
-import { fmtMoney, fmtNumber, labelsOf, riskFlagsOf, tagsOf } from '../lib/format'
+import {
+  aiBadge,
+  aiBadgeClass,
+  dealRef,
+  fmtMoney,
+  fmtNumber,
+  labelsOf,
+  publishLabel,
+  riskFlagsOf,
+  soldLabel,
+  tagsOf,
+} from '../lib/format'
 import { toast } from '../lib/toast'
 import Icon from '../components/Icon.vue'
 import ItemCard from '../components/ItemCard.vue'
@@ -33,15 +47,18 @@ const initialWatch = Number(route.query.watch)
 const filters = reactive({
   watch: Number.isFinite(initialWatch) && initialWatch > 0 ? String(initialWatch) : '',
   minScore: '0',
-  order: 'score',
+  order: 'ai',
   feedback: '',
+  ai: '',
   search: '',
+  includeGone: false,
 })
 
 const searchInput = ref('')
 const searchRef = ref<HTMLInputElement | null>(null)
 const items = ref<ItemRow[]>([])
 const total = ref(0)
+const hidden = ref(0)
 const loading = ref(true)
 const loadingMore = ref(false)
 const error = ref<string | null>(null)
@@ -73,10 +90,22 @@ const minScoreOptions = [
 ]
 
 const orderOptions = [
+  { value: 'ai', label: 'AI 优先' },
   { value: 'score', label: '分数优先' },
   { value: 'discount', label: '折扣优先' },
+  { value: 'publish', label: '发布时间优先' },
   { value: 'new', label: '最新发现' },
   { value: 'price', label: '价格从低到高' },
+]
+
+const aiOptions = [
+  { value: '', label: 'AI 结论：全部' },
+  { value: 'buy', label: 'AI：值得买' },
+  { value: 'watch', label: 'AI：再观察' },
+  { value: 'skip', label: 'AI：放弃' },
+  { value: 'none', label: 'AI：未复核' },
+  { value: 'stale', label: 'AI：结论过期' },
+  { value: 'conflict', label: 'AI：与规则冲突' },
 ]
 
 const feedbackOptions: Array<{ value: string; label: string }> = [
@@ -96,7 +125,9 @@ const hasFilters = computed(
     filters.watch !== '' ||
     filters.minScore !== '0' ||
     filters.search !== '' ||
-    filters.feedback !== '',
+    filters.feedback !== '' ||
+    filters.ai !== '' ||
+    filters.includeGone,
 )
 
 const hasMore = computed(() => lastBatch.value === LIMIT && items.value.length < total.value)
@@ -119,9 +150,12 @@ async function load(reset = true): Promise<void> {
       offset: reset ? 0 : offset.value,
       order: filters.order as ItemsQuery['order'],
       feedback: filters.feedback,
+      include_gone: filters.includeGone,
+      ai: filters.ai as ItemsQuery['ai'],
     })
     if (request !== latest) return
     total.value = result.total
+    hidden.value = result.hidden ?? 0
     lastBatch.value = result.items.length
     if (reset) {
       items.value = result.items
@@ -141,7 +175,7 @@ async function load(reset = true): Promise<void> {
 }
 
 watch(
-  () => [filters.watch, filters.minScore, filters.order, filters.feedback, filters.search] as const,
+  () => [filters.watch, filters.minScore, filters.order, filters.feedback, filters.ai, filters.search, filters.includeGone] as const,
   () => void load(true),
   { immediate: true },
 )
@@ -166,9 +200,91 @@ function resetFilters(): void {
   searchInput.value = ''
   filters.watch = ''
   filters.minScore = '0'
-  filters.order = 'score'
+  filters.order = 'ai'
   filters.feedback = ''
+  filters.ai = ''
   filters.search = ''
+  filters.includeGone = false
+}
+
+const rechecking = ref(false)
+const reviewing = ref(false)
+let recheckTimer = 0
+let reviewTimer = 0
+let refreshTimer = 0
+let eventSource: EventSource | null = null
+
+async function recheck(): Promise<void> {
+  if (rechecking.value) return
+  rechecking.value = true
+  try {
+    const result = await recheckItems()
+    toast.success(
+      `已开始复核 ${result.queued} 条（今日还剩 ${result.remaining} 条额度），完成后列表会自动刷新。`,
+    )
+    // 兜底：复核中途失败/中止时，别让按钮一直灰着
+    window.clearTimeout(recheckTimer)
+    recheckTimer = window.setTimeout(() => {
+      rechecking.value = false
+    }, 180000)
+  } catch (problem) {
+    rechecking.value = false
+    toast.error(problem instanceof Error ? problem.message : '复核没启动，再试一次。')
+  }
+}
+
+async function reviewPage(): Promise<void> {
+  if (reviewing.value) return
+  if (!items.value.length) {
+    toast.info('当前列表没有可复核的商品')
+    return
+  }
+  reviewing.value = true
+  try {
+    const result = await reviewItems(items.value.map((row) => row.item_id), 8)
+    if (result.started) {
+      toast.success(`已排队 ${result.queued} 条，逐条复核中；完成后列表会自动刷新。`)
+      window.clearTimeout(reviewTimer)
+      reviewTimer = window.setTimeout(() => {
+        reviewing.value = false
+      }, 120000)
+    } else {
+      reviewing.value = false
+      toast.info(result.reason || '这些商品都有最新结论了')
+    }
+  } catch (problem) {
+    reviewing.value = false
+    toast.error(problem instanceof Error ? problem.message : '批量复核没启动，再试一次。')
+  }
+}
+
+function applyItemsChanged(): void {
+  window.clearTimeout(recheckTimer)
+  rechecking.value = false
+  window.clearTimeout(reviewTimer)
+  reviewing.value = false
+  window.clearTimeout(refreshTimer)
+  refreshTimer = window.setTimeout(() => void load(true), 600)
+}
+
+function connectEvents(): void {
+  if (typeof EventSource === 'undefined') return
+  eventSource = new EventSource(EVENTS_URL)
+  eventSource.onmessage = (event) => {
+    try {
+      const payload = JSON.parse(event.data) as {
+        items_changed?: boolean
+        level?: string
+        msg?: string
+      }
+      if (payload.level === 'error' && payload.msg?.includes('复核')) {
+        toast.error(payload.msg)
+      }
+      if (payload.items_changed) applyItemsChanged()
+    } catch {
+      // 忽略非 JSON 的心跳/注释
+    }
+  }
 }
 
 function openItem(row: ItemRow): void {
@@ -188,11 +304,22 @@ async function mark(row: ItemRow, value: Exclude<FeedbackValue, ''>): Promise<vo
     toast.success(
       next === '' ? '已取消标记' : `已标记为${next === 'good' ? '值得聊' : next === 'bad' ? '不合适' : '已成交'}`,
     )
-    if (filters.feedback && filters.feedback !== next) void load(true)
+    if (filters.feedback && filters.feedback !== next) {
+      void load(true)
+    } else if (next === 'deal' || previous === 'deal') {
+      // 标成交会从在售列表收起，取消成交会恢复，都需要重取
+      void load(true)
+    }
   } catch (problem) {
     row.feedback = previous
     toast.error(problem instanceof Error ? problem.message : '标记没保存上，再试一次。')
   }
+}
+
+function setFeedbackFilter(value: string): void {
+  filters.feedback = value
+  // 「已成交」的那批被收起在 sold 里，筛它时自动把已售/下架也放出来
+  if (value === 'deal') filters.includeGone = true
 }
 
 function onFeedback(payload: { itemId: string; feedback: FeedbackValue }): void {
@@ -206,6 +333,10 @@ function feedbackClass(value: FeedbackValue): string {
   if (value === 'bad') return 'border-red/60 bg-red/10 text-red'
   if (value === 'deal') return 'border-ink/40 bg-ink/10 text-ink'
   return ''
+}
+
+function rowAi(row: ItemRow): ReturnType<typeof aiBadge> {
+  return aiBadge(row.llm_verdict, row.llm_stale)
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -226,9 +357,16 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  connectEvents()
+})
 onBeforeUnmount(() => {
   window.clearTimeout(searchTimer)
+  window.clearTimeout(recheckTimer)
+  window.clearTimeout(reviewTimer)
+  window.clearTimeout(refreshTimer)
+  eventSource?.close()
   window.removeEventListener('keydown', onKeydown)
 })
 </script>
@@ -237,6 +375,12 @@ onBeforeUnmount(() => {
   <div>
     <PageHeader title="商品库" subtitle="所有扫到的商品都在这里；点一行看评分构成、AI 判断和卖家底细。">
       <template #actions>
+        <button type="button" class="btn btn-ghost" :disabled="reviewing" @click="reviewPage">
+          <Icon name="send" :size="13" /> {{ reviewing ? '复核进行中' : 'AI 复核本页' }}
+        </button>
+        <button type="button" class="btn btn-ghost" :disabled="rechecking" @click="recheck">
+          <Icon name="refresh" :size="13" /> {{ rechecking ? '复核已提交' : '复核在售' }}
+        </button>
         <button type="button" class="btn btn-ghost" @click="load(true)">
           <Icon name="refresh" :size="13" /> 刷新
         </button>
@@ -257,6 +401,24 @@ onBeforeUnmount(() => {
         <div class="w-[128px]">
           <SelectField v-model="filters.order" :options="orderOptions" small aria-label="排序" />
         </div>
+        <div class="w-[150px]">
+          <SelectField v-model="filters.ai" :options="aiOptions" small aria-label="AI 结论筛选" />
+        </div>
+
+        <button
+          type="button"
+          class="h-8 shrink-0 rounded-full border px-3 text-[11px] leading-none transition-colors duration-150"
+          :class="
+            filters.includeGone
+              ? 'border-ink bg-ink text-paper'
+              : 'border-line bg-paper-2 text-ink-2 hover:border-[#d5cec1] hover:text-ink'
+          "
+          :aria-pressed="filters.includeGone"
+          title="默认只显示在售商品；打开后把已售、已下架的也列出来"
+          @click="filters.includeGone = !filters.includeGone"
+        >
+          含已售/下架
+        </button>
 
         <div class="flex items-center rounded-full border border-line bg-paper-2 p-1">
           <button
@@ -270,7 +432,7 @@ onBeforeUnmount(() => {
                 : 'text-muted hover:text-ink-2'
             "
             :aria-pressed="filters.feedback === option.value"
-            @click="filters.feedback = option.value"
+            @click="setFeedbackFilter(option.value)"
           >
             {{ option.label }}
           </button>
@@ -305,7 +467,19 @@ onBeforeUnmount(() => {
 
     <div class="mt-4 flex flex-wrap items-center justify-between gap-3">
       <p class="text-[11.5px] text-ink-2">
-        库内共 <span class="num font-medium text-ink">{{ fmtNumber(total) }}</span> 条
+        库内共 <span class="num font-medium text-ink">{{ fmtNumber(total) }}</span> 条{{ filters.includeGone ? '（含已售/下架/成交）' : '在售' }}
+        <template v-if="hidden > 0">
+          · 已隐藏
+          <button
+            type="button"
+            class="num underline underline-offset-2 transition-colors hover:text-ink"
+            title="把已售/下架的也列出来"
+            @click="filters.includeGone = true"
+          >
+            {{ fmtNumber(hidden) }}
+          </button>
+          条已售/下架/成交
+        </template>
         <template v-if="items.length">，已显示 <span class="num text-ink">{{ items.length }}</span> 条</template>
         <span v-if="hasFilters" class="text-muted"> · 已套用筛选</span>
       </p>
@@ -373,7 +547,7 @@ onBeforeUnmount(() => {
               <tr class="border-b border-line text-left">
                 <th class="px-4 py-2.5"><span class="label-xs">图</span></th>
                 <th class="px-3 py-2.5"><span class="label-xs">商品 / 标签</span></th>
-                <th class="px-3 py-2.5"><span class="label-xs">价格 / 相对中位价</span></th>
+                <th class="px-3 py-2.5"><span class="label-xs">价格 / 相对下四分位</span></th>
                 <th class="px-1 py-2.5 text-center"><span class="label-xs">分数</span></th>
                 <th class="px-3 py-2.5"><span class="label-xs">风险旗标</span></th>
                 <th class="px-4 py-2.5 text-right"><span class="label-xs">反馈</span></th>
@@ -384,6 +558,7 @@ onBeforeUnmount(() => {
                 v-for="row in items"
                 :key="row.item_id"
                 class="group cursor-pointer border-b border-line/70 transition-[background-color,box-shadow] duration-150 last:border-b-0 hover:bg-paper-2 hover:shadow-[inset_2px_0_0_#D8432A]"
+                :class="row.sold_at ? 'opacity-60' : ''"
                 tabindex="0"
                 :aria-label="`查看 ${row.title}`"
                 @click="openItem(row)"
@@ -405,6 +580,12 @@ onBeforeUnmount(() => {
                   </p>
                   <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-muted">
                     <span
+                      v-if="row.sold_at"
+                      class="rounded-full border border-ink/30 bg-ink/5 px-1.5 py-0.5 font-medium leading-none text-ink"
+                    >
+                      {{ soldLabel(row) }}
+                    </span>
+                    <span
                       v-if="row.spec_key"
                       class="num rounded-full border border-line bg-raise px-1.5 py-0.5 leading-none text-ink-2"
                     >
@@ -418,6 +599,13 @@ onBeforeUnmount(() => {
                       {{ label.value }}
                     </span>
                     <span v-for="tag in tagsOf(row)" :key="tag" class="text-jade">{{ tag }}</span>
+                    <span
+                      v-if="row.publish_at"
+                      class="rounded-full border border-line bg-raise px-1.5 py-0.5 leading-none text-ink-2"
+                      :title="`发布于 ${row.publish_at}`"
+                    >
+                      {{ publishLabel(row.publish_at) }}
+                    </span>
                     <span class="truncate">{{ row.area || '地区未知' }}</span>
                   </div>
                 </td>
@@ -428,12 +616,28 @@ onBeforeUnmount(() => {
                     <span v-if="row.want_cnt" class="num text-[9.5px] text-muted">{{ row.want_cnt }} 人想要</span>
                   </div>
                   <div class="mt-1.5">
-                    <MedianBar :price="row.price" :median="row.market_median" />
+                    <MedianBar :price="row.price" :median="dealRef(row.market_p25, row.market_median)" />
                   </div>
                 </td>
 
                 <td class="px-1 py-3 text-center align-middle">
                   <ScoreMark :score="row.score" :verdict="row.verdict" size="sm" stack />
+                  <div v-if="row.llm_verdict || row.llm_stale" class="mt-1 flex flex-wrap items-center justify-center gap-1">
+                    <span
+                      class="rounded-full border px-1.5 py-[1px] text-[9px] leading-none"
+                      :class="aiBadgeClass(rowAi(row).tone)"
+                      :title="rowAi(row).title"
+                    >
+                      {{ rowAi(row).label }}
+                    </span>
+                    <span
+                      v-if="row.ai_conflict"
+                      class="rounded-full border border-red/50 px-1.5 py-[1px] text-[9px] leading-none text-red"
+                      :title="row.ai_conflict_reason"
+                    >
+                      与规则冲突
+                    </span>
+                  </div>
                 </td>
 
                 <td class="px-3 py-3 align-middle">
@@ -505,8 +709,11 @@ onBeforeUnmount(() => {
       :open="drawerOpen"
       :item-id="activeItem?.item_id ?? null"
       :initial="activeItem"
+      :watch-id="filters.watch ? Number(filters.watch) : activeItem?.score_watch ?? null"
       @close="closeItem"
       @updated="onFeedback"
+      @sold="() => void load(true)"
+      @reviewed="() => void load(true)"
     />
   </div>
 </template>

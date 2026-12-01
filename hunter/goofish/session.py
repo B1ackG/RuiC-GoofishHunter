@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import signal
 import subprocess
 import time
@@ -22,6 +23,7 @@ from urllib.parse import quote
 from hunter.config import PATHS, RUNTIME
 from hunter.goofish.errors import (
     ApiError,
+    ChatPageUnusable,
     LoginRequired,
     RiskControl,
     SessionStale,
@@ -39,6 +41,43 @@ NEXT_PAGE_SELECTOR = (
 SEARCH_API = "mtop.taobao.idlemtopsearch.pc.search"
 DETAIL_API = "mtop.taobao.idle.pc.detail"
 SELLER_HEAD_API = "mtop.idle.web.user.page.head"
+
+# ---------------------------------------------------------------- 私信（唯一的写操作）
+CHAT_URL = "https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}"
+
+# 会话页输入框：桌面 IM 与移动端 H5 的形态不一样，按顺序试
+CHAT_INPUT_SELECTORS = (
+    "textarea[placeholder*='说点什么']",
+    "textarea[placeholder*='发消息']",
+    "textarea[placeholder*='输入']",
+    "div[contenteditable='true'][data-placeholder]",
+    "[contenteditable='true']",
+    "textarea",
+)
+CHAT_INPUT_PLACEHOLDER = re.compile(r"说点什么|发消息|输入消息|和.*打个招呼|请输入")
+CHAT_SEND_SELECTORS = (
+    # 实测：按钮在 .sendbox-bottom 里，文案是「发 送」（中间有空格）
+    ".sendbox-bottom--O2c5fyIe button",
+    "[class*='sendbox-bottom'] button",
+    "button:has-text('发 送')",
+    "button:has-text('发送')",
+    "div[role='button']:has-text('发送')",
+    "[class*='send-btn']",
+    "[class*='sendBtn']",
+)
+# 页面级护栏：不是接口 ret，而是肉眼可见的墙
+CHAT_RISK_MARKERS = (
+    "验证码", "安全验证", "滑块", "请完成验证", "访问受限",
+    "操作过于频繁", "当前环境异常", "系统繁忙", "被挤爆",
+)
+CHAT_LOGIN_MARKERS = ("扫码登录", "请登录", "登录后查看", "手机号登录")
+CHAT_CAPTCHA_SELECTORS = (
+    "#nc_1_wrapper",
+    ".nc-container",
+    "iframe[src*='baxia']",
+    "iframe[src*='captcha']",
+    "[class*='captcha']",
+)
 
 # 无头浏览器在闲鱼这边是「能用」的，但必须伪装成移动端页面：
 # 桌面 UA 的登录页会直接判「非法访问」，而移动端 UA + 触摸仿真可以正常出搜索结果。
@@ -138,6 +177,63 @@ def _short_launch_error(message: str) -> str:
     return message.splitlines()[0][:160]
 
 
+def _kill_pid(pid: int) -> bool:
+    if pid == os.getpid():
+        return False
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            os.kill(pid, signal.SIGTERM)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _kill_profile_browsers_win(profile: Path) -> int:
+    marker = str(profile.resolve()).lower()
+    try:
+        listing = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process | "
+                "Where-Object { $_.Name -match '^(msedge|chrome|chromium)\\.exe$' } | "
+                "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001
+        return 0
+    raw = (listing.stdout or "").strip()
+    if not raw:
+        return 0
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return 0
+    if isinstance(data, dict):
+        data = [data]
+    killed = 0
+    for item in data:
+        cmd = str(item.get("CommandLine") or "").lower()
+        pid = item.get("ProcessId")
+        if not pid or marker not in cmd:
+            continue
+        if _kill_pid(int(pid)):
+            killed += 1
+    return killed
+
+
 def _kill_profile_browsers(profile: Path) -> int:
     """清掉还占着这个 profile 的浏览器进程。
 
@@ -145,6 +241,8 @@ def _kill_profile_browsers(profile: Path) -> int:
     残留进程会一直锁着 profile，之后每次抓取都报「profile 被占用」。
     只杀命令行里写明这一份 user-data-dir 的进程，不碰用户自己的浏览器。
     """
+    if os.name == "nt":
+        return _kill_profile_browsers_win(profile)
     marker = f"--user-data-dir={profile}"
     try:
         listing = subprocess.run(
@@ -161,13 +259,10 @@ def _kill_profile_browsers(profile: Path) -> int:
         if marker not in line:
             continue
         pid_text = line.split(None, 1)[0]
-        if not pid_text.isdigit() or int(pid_text) == os.getpid():
+        if not pid_text.isdigit():
             continue
-        try:
-            os.kill(int(pid_text), signal.SIGTERM)
+        if _kill_pid(int(pid_text)):
             killed += 1
-        except Exception:  # noqa: BLE001
-            pass
     return killed
 
 
@@ -188,12 +283,21 @@ class BrowserHub:
         self._profile_locks: dict[str, Any] = {}
         # 每个账号当前上下文的（是否无头, 是否可见），请求不一致时重建
         self._modes: dict[str, tuple[bool, bool]] = {}
+        # 最近一次私信实际用的页面形态（mobile | desktop），用于审计
+        self._chat_mode: dict[str, str] = {}
 
     def session_lock(self, account: str) -> asyncio.Lock:
         return self._session_locks.setdefault(account, asyncio.Lock())
 
     def start_cooldown(self, account: str, seconds: int) -> None:
         self._cooldown_until[account] = time.monotonic() + max(0, seconds)
+
+    def clear_cooldown(self, account: str) -> None:
+        self._cooldown_until.pop(account, None)
+
+    def cooldown_remaining(self, account: str) -> float:
+        """冷却还剩多少秒（0 表示没冷却），给 pipeline/web 做前置拦截。"""
+        return max(0.0, self._cooldown_until.get(account, 0.0) - time.monotonic())
 
     # ------------------------------------------------------------------ 生命周期
     async def _ensure_playwright(self):
@@ -211,15 +315,25 @@ class BrowserHub:
         minimized: Optional[bool] = None,
         mobile: Optional[bool] = None,
     ):
+        existing = self._contexts.get(account)
+        if existing is not None and not self._context_alive(existing):
+            # 用户把扫码窗关掉后，Playwright 上下文已死，不能继续拿来复用
+            await self.restart(account)
+            existing = None
+
+        if existing is not None and headless is None and minimized is None and mobile is None:
+            # 调用方没指定模式：沿用当前窗口。
+            # 登录轮询会反复走 page()/login_state()，绝不能把可见扫码窗拆掉重开成无头。
+            return existing
+
         want_headless = RUNTIME.headless if headless is None else headless
         want_minimized = RUNTIME.minimize_browser if minimized is None else minimized
         # 无头抓取走移动端仿真；登录窗口保留桌面形态，方便扫码
         use_mobile = want_headless if mobile is None else mobile
         mode = (want_headless, not want_minimized, use_mobile)
 
-        existing = self._contexts.get(account)
         if existing is not None:
-            # 抓取要后台、扫码要可见：模式变了就把旧窗口关掉重建
+            # 抓取要后台、扫码要可见：调用方明确改模式才重建
             if self._modes.get(account) == mode:
                 return existing
             await self.restart(account)
@@ -263,6 +377,8 @@ class BrowserHub:
         else:
             # 本机系统代理经常是关掉的 Clash 端口，浏览器会直接 ERR_PROXY_CONNECTION_FAILED
             options["args"].append("--no-proxy-server")
+        if not want_headless:
+            options["args"].extend(["--window-position=80,80", "--window-size=1440,900"])
         try:
             ctx = await pw.chromium.launch_persistent_context(
                 channel=RUNTIME.browser_channel, **options
@@ -322,7 +438,31 @@ class BrowserHub:
         if want_minimized and not want_headless:
             # 先快速试两次，缩短窗口闪现；页面就绪后在 ensure_login 里再确保一次
             await self.minimize(account, attempts=2)
+        elif not want_headless:
+            await self.raise_window(account)
         return ctx
+
+    async def raise_window(self, account: str) -> bool:
+        """把扫码窗口从最小化/后台拉到前台。Windows 上尤其容易被其它窗口挡住。"""
+        ctx = self._contexts.get(account)
+        if ctx is None:
+            return False
+        try:
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await page.bring_to_front()
+            cdp = await ctx.new_cdp_session(page)
+            try:
+                info = await cdp.send("Browser.getWindowForTarget")
+                window_id = info["windowId"]
+                await cdp.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": window_id, "bounds": {"windowState": "normal"}},
+                )
+            finally:
+                await cdp.detach()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     async def minimize(self, account: str, attempts: int = 6) -> bool:
         """把窗口最小化到 Dock：抓取照常跑，屏幕和焦点都不被占用。
@@ -364,6 +504,8 @@ class BrowserHub:
         ctx = self._contexts.pop(account, None)
         self._pages.pop(account, None)
         self._modes.pop(account, None)
+        self._chat_mode.pop(account, None)
+        self._warmed.discard(account)
         if ctx is not None:
             try:
                 await ctx.close()
@@ -372,8 +514,26 @@ class BrowserHub:
         self._release_profile_lock(account)
         print(f"[session] 已重建 {account} 的浏览器会话")
 
+    def _context_alive(self, ctx: Any) -> bool:
+        if ctx is None:
+            return False
+        try:
+            pages = list(ctx.pages)
+            if not pages:
+                return False
+            return any(not page.is_closed() for page in pages)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def window_alive(self, account: str) -> bool:
+        return self._context_alive(self._contexts.get(account))
+
     async def page(self, account: str):
-        ctx = await self.context(account)
+        ctx = self._contexts.get(account)
+        if ctx is None or not self._context_alive(ctx):
+            if ctx is not None:
+                await self.restart(account)
+            ctx = await self.context(account)
         page = self._pages.get(account)
         if page is None or page.is_closed():
             try:
@@ -451,6 +611,12 @@ class BrowserHub:
 
     # ------------------------------------------------------------------ 登录态
     async def login_state(self, account: str) -> dict:
+        if not self.window_alive(account):
+            return {
+                "logged_in": False,
+                "window_closed": True,
+                "detail": "浏览器窗口已关闭",
+            }
         page = await self.page(account)
         try:
             cookies = await page.context.cookies()
@@ -586,23 +752,33 @@ class BrowserHub:
         except Exception:  # noqa: BLE001
             return None
 
-    async def page_detail(self, account: str, item_id: str) -> Optional[dict]:
-        """页面驱动的详情：为一件商品开一个临时页，拦详情响应后立刻关掉。"""
+    async def page_detail(self, account: str, item_id: str, *, wait_ms: int = 30_000) -> Optional[dict]:
+        """页面驱动的详情：为一件商品开一个临时页，拦详情响应后立刻关掉。
+
+        wait_ms 只影响「等详情响应」这一步：复核已下架商品时调小，别让一个死链
+        把整轮扫描拖住。
+        """
         ctx = await self.context(account)
         await self._throttle(account)
+        # 详情是整页导航，比接口调用重得多：再压一段随机间隔，模拟真人翻页，
+        # 也避免连续 open/close 临时页被识别成脚本。
+        await asyncio.sleep(random.uniform(0.8, 2.0))
         page = await ctx.new_page()
+        payload: Optional[dict] = None
         try:
             async with page.expect_response(
                 lambda r: DETAIL_RESPONSE_FRAGMENT in r.url and r.request.method == "POST",
-                timeout=30_000,
+                timeout=wait_ms,
             ) as info:
                 await page.goto(
                     f"https://www.goofish.com/item?id={item_id}",
                     wait_until="domcontentloaded",
                     timeout=45_000,
                 )
-            return await (await info.value).json()
+            payload = await (await info.value).json()
         except Exception:  # noqa: BLE001
+            if "passport" in page.url or "/login" in page.url:
+                raise LoginRequired("商品页被跳转到登录，登录态已失效")
             return None
         finally:
             try:
@@ -610,10 +786,265 @@ class BrowserHub:
             except Exception:  # noqa: BLE001
                 pass
 
-        # 有头兜底模式下，页面就绪后窗口一定存在了，这时再收一次
-        mode = self._modes.get(account)
-        if mode and not mode[0] and not mode[1]:
-            await self.minimize(account)
+        # 详情也会返回风控/验证页：不能当普通失败继续打下一条
+        ret_text = " ".join(str(item) for item in ((payload or {}).get("ret") or []))
+        if any(marker in ret_text for marker in RISK_MARKERS):
+            self._cooldown_until[account] = time.monotonic() + RUNTIME.cooldown_sec
+            raise RiskControl(ret_text)
+        return payload
+
+    # ------------------------------------------------------------------ 私信（写操作）
+    async def _chat_context(self, account: str, mode: str):
+        """返回 (context, 实际形态, 是否临时切到了桌面)。"""
+        if mode == "desktop":
+            ctx = await self.context(account, headless=False, minimized=False, mobile=False)
+            return ctx, "desktop", RUNTIME.headless
+        ctx = await self.context(account)
+        flags = self._modes.get(account) or (RUNTIME.headless, True, True)
+        return ctx, ("mobile" if flags[2] else "desktop"), False
+
+    async def _detect_chat_wall(self, account: str, page) -> None:
+        for selector in CHAT_CAPTCHA_SELECTORS:
+            try:
+                locator = page.locator(selector)
+                if await locator.count() and await locator.first.is_visible():
+                    self.start_cooldown(account, RUNTIME.cooldown_sec)
+                    raise RiskControl(f"会话页出现验证码/安全验证（{selector}）")
+            except RiskControl:
+                raise
+            except Exception:  # noqa: BLE001
+                continue
+
+        text = ""
+        try:
+            text = await page.inner_text("body")
+        except Exception:  # noqa: BLE001
+            pass
+        if any(marker in text for marker in CHAT_RISK_MARKERS):
+            self.start_cooldown(account, RUNTIME.cooldown_sec)
+            raise RiskControl("会话页提示需要安全验证/访问过于频繁")
+        if any(marker in text for marker in CHAT_LOGIN_MARKERS):
+            raise LoginRequired("会话页要求登录，登录态可能已失效")
+
+    async def _find_chat_input(self, page, timeout_ms: int):
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            for selector in CHAT_INPUT_SELECTORS:
+                try:
+                    locator = page.locator(selector)
+                    count = await locator.count()
+                    for index in range(min(count, 3)):
+                        item = locator.nth(index)
+                        if await item.is_visible():
+                            return item, selector
+                except Exception:  # noqa: BLE001
+                    continue
+            try:
+                locator = page.get_by_placeholder(CHAT_INPUT_PLACEHOLDER)
+                if await locator.count():
+                    item = locator.first
+                    if await item.is_visible():
+                        return item, "placeholder"
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.5)
+        return None, ""
+
+    async def _chat_send_button(self, page, timeout_ms: int = 5_000):
+        """发送按钮在输入文字前是 disabled 的，要等它变可用再返回。"""
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            for selector in CHAT_SEND_SELECTORS:
+                try:
+                    locator = page.locator(selector)
+                    count = await locator.count()
+                    for index in range(min(count, 4)):
+                        item = locator.nth(index)
+                        if await item.is_visible() and await item.is_enabled():
+                            return item, selector
+                except Exception:  # noqa: BLE001
+                    continue
+            await asyncio.sleep(0.3)
+        return None, ""
+
+    async def _read_chat_input(self, locator) -> str:
+        try:
+            return await locator.input_value()
+        except Exception:  # noqa: BLE001
+            try:
+                return await locator.inner_text()
+            except Exception:  # noqa: BLE001
+                return ""
+
+    async def _await_sent(self, page, text: str, input_locator, timeout_ms: int) -> bool:
+        """发送成功的判定：输入框被清空 + 消息文本出现在会话里，两者都成立才算。"""
+        deadline = time.monotonic() + timeout_ms / 1000
+        cleared = False
+        while time.monotonic() < deadline:
+            current = await self._read_chat_input(input_locator)
+            if not current.strip():
+                cleared = True
+                break
+            await asyncio.sleep(0.5)
+        if not cleared:
+            return False
+        needle = (text or "").strip()[:12]
+        if not needle:
+            return True
+        while time.monotonic() < deadline:
+            try:
+                if await page.get_by_text(needle, exact=False).count():
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.5)
+        return False
+
+    async def _screenshot(self, page, item_id: str, prefix: str) -> str:
+        try:
+            PATHS.ensure()
+            name = f"{prefix}_{item_id}_{int(time.time() * 1000)}.png"
+            await page.screenshot(path=str(PATHS.shots / name), timeout=8_000)
+            return name
+        except Exception:  # noqa: BLE001
+            return ""
+
+    async def _probe_chat_dom(self, page) -> dict:
+        """探测用：把输入框/按钮的候选选择器与页面片段抓出来，不点任何东西。"""
+        report: dict[str, Any] = {
+            "inputs": [], "buttons": [], "textarea_count": 0, "editable_count": 0,
+            "body_text_head": "", "iframe_srcs": [],
+        }
+        for selector in CHAT_INPUT_SELECTORS:
+            entry: dict[str, Any] = {"selector": selector, "count": -1, "visible": False, "html": ""}
+            try:
+                locator = page.locator(selector)
+                entry["count"] = await locator.count()
+                if entry["count"]:
+                    item = locator.first
+                    entry["visible"] = await item.is_visible()
+                    entry["html"] = (await item.evaluate("el => el.outerHTML"))[:240]
+            except Exception:  # noqa: BLE001
+                pass
+            report["inputs"].append(entry)
+        for selector in CHAT_SEND_SELECTORS:
+            entry = {"selector": selector, "count": -1, "visible": False, "enabled": False, "html": ""}
+            try:
+                locator = page.locator(selector)
+                entry["count"] = await locator.count()
+                if entry["count"]:
+                    item = locator.first
+                    entry["visible"] = await item.is_visible()
+                    entry["enabled"] = await item.is_enabled()
+                    entry["html"] = (await item.evaluate("el => el.outerHTML"))[:240]
+            except Exception:  # noqa: BLE001
+                pass
+            report["buttons"].append(entry)
+        try:
+            report["textarea_count"] = await page.locator("textarea").count()
+            report["editable_count"] = await page.locator("[contenteditable='true']").count()
+            report["body_text_head"] = (await page.inner_text("body"))[:400]
+            report["iframe_srcs"] = await page.eval_on_selector_all(
+                "iframe", "els => els.map(e => e.src)"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return report
+
+    async def send_chat(
+        self,
+        account: str,
+        item_id: str,
+        seller_id: str,
+        text: str,
+        *,
+        mode: str = "auto",
+        dry_run: bool = False,
+        pace_sec: float = 4.0,
+    ) -> dict:
+        """在临时页里把一句话发进会话，并回读确认。dry_run 只填不发。"""
+        remaining = self.cooldown_remaining(account)
+        if remaining > 0:
+            raise RiskControl(f"风控冷却中，还需约 {int(remaining // 60) + 1} 分钟")
+
+        state = await self.login_state(account)
+        if not state.get("logged_in"):
+            await self.goto_home(account)
+            state = await self.login_state(account)
+            if not state.get("logged_in"):
+                raise LoginRequired(state.get("detail") or "登录态已失效")
+
+        ctx, used_mode, switched = await self._chat_context(account, mode)
+        self._chat_mode[account] = used_mode
+        await self._throttle(account)
+        page = await ctx.new_page()
+        url = CHAT_URL.format(item_id=item_id, seller_id=seller_id)
+        started = time.monotonic()
+        selectors = {"input": "", "send": ""}
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            await asyncio.sleep(random.uniform(2.0, 3.5))
+            if "passport" in page.url or "/login" in page.url:
+                raise LoginRequired("会话页被跳转到登录，登录态已失效")
+            await self._detect_chat_wall(account, page)
+
+            input_locator, input_selector = await self._find_chat_input(page, 12_000)
+            if input_locator is None:
+                probe = await self._probe_chat_dom(page)
+                raise ChatPageUnusable("会话页没有可用的输入框", reason="no_input", probe=probe)
+            selectors["input"] = input_selector
+
+            await input_locator.click()
+            try:
+                await input_locator.fill(text)
+            except Exception:  # noqa: BLE001
+                pass
+            current = await self._read_chat_input(input_locator)
+            if text.strip() not in current:
+                await input_locator.click()
+                await page.keyboard.press("Control+A")
+                await page.keyboard.press("Backspace")
+                await page.keyboard.type(text, delay=40)
+
+            if dry_run:
+                return {
+                    "ok": True, "confirmed": False, "dry_run": True, "mode": used_mode,
+                    "selectors": selectors, "url": url, "final_url": page.url,
+                    "screenshot": await self._screenshot(page, item_id, "chat-probe"),
+                    "network_ret": "", "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "probe": await self._probe_chat_dom(page),
+                }
+
+            # 软节流：只在真正发送前等，降低风控概率
+            await asyncio.sleep(max(0.5, pace_sec) + random.uniform(0, 1.0))
+
+            button, button_selector = await self._chat_send_button(page)
+            selectors["send"] = button_selector
+            clicked = False
+            if button is not None:
+                try:
+                    await button.click(timeout=5_000)
+                    clicked = True
+                except Exception:  # noqa: BLE001
+                    clicked = False
+            if not clicked:
+                await page.keyboard.press("Enter")
+
+            confirmed = await self._await_sent(page, text, input_locator, 12_000)
+            return {
+                "ok": True, "confirmed": confirmed, "dry_run": False, "mode": used_mode,
+                "selectors": selectors, "url": url, "final_url": page.url,
+                "screenshot": await self._screenshot(page, item_id, "contact"),
+                "network_ret": "", "elapsed_ms": int((time.monotonic() - started) * 1000),
+            }
+        finally:
+            try:
+                await page.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if switched:
+                # 临时切过桌面窗：用完立刻回滚，别让后续扫描静默跑在桌面 UA 上
+                await self.restart(account)
 
     async def save_state(self, account: str) -> Path:
         ctx = await self.context(account)
@@ -687,8 +1118,8 @@ class BrowserHub:
                 await self.restart(account)
                 await asyncio.sleep(2.0)
                 if attempt >= retries:
-                    raise RiskControl(
-                        "接口连续超时，已重建浏览器；直调通道暂不可用，已改用页面驱动"
+                    raise SessionStale(
+                        "接口连续超时，已重建浏览器；直调通道暂不可用"
                     )
                 try:
                     await self.ensure_login(account)

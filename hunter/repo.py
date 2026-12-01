@@ -15,6 +15,7 @@ from hunter.models import (
     Watch,
     now_iso,
 )
+from hunter.scoring.rules import title_hits_keyword
 
 
 # --------------------------------------------------------------------------- 设置
@@ -77,6 +78,125 @@ def account_set_status(account_id: int, status: str, error: str | None = None) -
             "THEN ? ELSE last_ok_at END WHERE id = ?",
             (status, error, status, now_iso(), account_id),
         )
+
+
+# 风控退避：第 1/2/3/4 次分别冷却 15 分钟 / 1 小时 / 4 小时 / 12 小时
+RISK_BACKOFF_MAX_SEC = 12 * 3600
+
+
+def account_risk_bump(name: str, *, base_sec: int = 900) -> tuple[int, int]:
+    """记一次风控，按连击次数返回 (冷却秒数, 累计次数)，并把截止时间落库。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id, risk_strikes FROM accounts WHERE name = ?", (name,)
+        ).fetchone()
+        strikes = int((row["risk_strikes"] if row else 0) or 0) + 1
+        seconds = min(base_sec * (4 ** (strikes - 1)), RISK_BACKOFF_MAX_SEC)
+        until = (datetime.now() + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+        if row:
+            conn.execute(
+                "UPDATE accounts SET risk_strikes = ?, risk_at = ?, cooldown_until = ?, "
+                "status = 'risk' WHERE name = ?",
+                (strikes, now_iso(), until, name),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO accounts(name, profile_dir, status, risk_strikes, risk_at, "
+                "cooldown_until, created_at) VALUES (?, ?, 'risk', ?, ?, ?, ?)",
+                (name, name, strikes, now_iso(), until, now_iso()),
+            )
+    return seconds, strikes
+
+
+def account_risk_clear(name: str) -> None:
+    """成功跑完一轮 / 一次复核后清零，避免历史连击一直放大冷却。"""
+    with db() as conn:
+        conn.execute(
+            "UPDATE accounts SET risk_strikes = 0, risk_at = NULL, cooldown_until = NULL "
+            "WHERE name = ?",
+            (name,),
+        )
+
+
+def account_cooldown_remaining(name: str) -> int:
+    """库里记录的剩余冷却秒数（0 表示已过期或没冷却），用于重启后恢复。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT cooldown_until FROM accounts WHERE name = ?", (name,)
+        ).fetchone()
+    if not row or not row["cooldown_until"]:
+        return 0
+    try:
+        until = datetime.fromisoformat(str(row["cooldown_until"]))
+    except ValueError:
+        return 0
+    return max(0, int((until - datetime.now()).total_seconds()))
+
+
+def restore_runtime_cooldowns(start_cooldown) -> int:
+    """把库里还没过期的冷却写回运行时。已过期的不加时，返回恢复了几个账号。"""
+    restored = 0
+    for account in accounts_list():
+        remaining = account_cooldown_remaining(account["name"])
+        if remaining <= 0:
+            continue
+        start_cooldown(account["name"], remaining)
+        restored += 1
+    return restored
+
+
+def watches_postpone_account(account: str, seconds: int) -> int:
+    """把该账号下关注的 next_run_at 推到至少 now+seconds，避免冷却期内反复到期。"""
+    seconds = max(0, int(seconds))
+    if seconds <= 0:
+        return 0
+    until = (datetime.now() + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+    row = account_get_by_name(account)
+    account_id = int(row["id"]) if row else None
+    accounts = accounts_list()
+    is_default = bool(accounts) and accounts[0]["name"] == account
+    with db() as conn:
+        if is_default:
+            cursor = conn.execute(
+                """UPDATE watches SET next_run_at = ?
+                   WHERE enabled = 1
+                     AND (account_id IS NULL OR account_id = ?)
+                     AND (next_run_at IS NULL OR next_run_at < ?)""",
+                (until, account_id, until),
+            )
+        elif account_id is not None:
+            cursor = conn.execute(
+                """UPDATE watches SET next_run_at = ?
+                   WHERE enabled = 1 AND account_id = ?
+                     AND (next_run_at IS NULL OR next_run_at < ?)""",
+                (until, account_id, until),
+            )
+        else:
+            return 0
+        return int(cursor.rowcount or 0)
+
+
+def recheck_add(account: str, items: int) -> None:
+    if items <= 0:
+        return
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO recheck_events(account, items, created_at) VALUES (?, ?, ?)",
+            (account, int(items), now_iso()),
+        )
+
+
+def recheck_used_today(account: str = "") -> int:
+    """今天已经手动复核了多少条；account 为空则统计全部。"""
+    start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    sql = "SELECT COALESCE(SUM(items), 0) AS n FROM recheck_events WHERE created_at >= ?"
+    params: list[Any] = [start]
+    if account:
+        sql += " AND account = ?"
+        params.append(account)
+    with db() as conn:
+        row = conn.execute(sql, params).fetchone()
+    return int(row["n"] if row else 0)
 
 
 # --------------------------------------------------------------------------- 关注
@@ -165,12 +285,74 @@ def item_get(item_id: str) -> Optional[dict]:
     return _decode_item(row) if row else None
 
 
+# ------------------------------------------------------------------ AI 结论失效判断
+# 只比「语义字段」：价格/标题/描述/标签/卖家信用。
+# 热度（want/browse/collect）每轮都变，绝不参与，否则每轮全量作废。
+_SEMANTIC_LABELS = ("成色", "拆修和功能", "版本", "存储容量")
+
+
+def _num_changed(old: Any, new: Any, tol: float = 0.01) -> bool:
+    """新值缺失 = 本次没给，不算变化；老值缺失 = 从无到有，算变化。"""
+    if new is None:
+        return False
+    if old is None:
+        return True
+    try:
+        return abs(float(old) - float(new)) > tol
+    except (TypeError, ValueError):
+        return True
+
+
+def _text_changed(old: Any, new: Any) -> bool:
+    if not new:
+        return False
+    return " ".join(str(old or "").split()) != " ".join(str(new).split())
+
+
+def _labels_changed(old_json: Any, new_labels: Optional[dict]) -> bool:
+    if not new_labels:
+        return False
+    try:
+        old = json.loads(old_json or "{}")
+    except (TypeError, json.JSONDecodeError):
+        old = {}
+    if not isinstance(old, dict):
+        old = {}
+    return any(str(old.get(key) or "") != str(new_labels.get(key) or "") for key in _SEMANTIC_LABELS)
+
+
+def _mark_stale(conn: Any, item_id: str, *, watch_id: Optional[int] = None) -> None:
+    """只标已有结论的行；没跑过/只有报错的行不需要「过期」。"""
+    sql = (
+        "UPDATE scores SET llm_stale = 1 "
+        "WHERE item_id = ? AND llm_verdict IS NOT NULL AND COALESCE(llm_stale, 0) = 0"
+    )
+    params: list[Any] = [item_id]
+    if watch_id is not None:
+        sql += " AND watch_id = ?"
+        params.append(watch_id)
+    conn.execute(sql, params)
+
+
+def llm_mark_stale(item_id: str, *, watch_id: Optional[int] = None) -> None:
+    with db() as conn:
+        _mark_stale(conn, item_id, watch_id=watch_id)
+
+
 def item_upsert_card(card: ItemCard, detail: Optional[ItemDetail] = None) -> bool:
     """写入或刷新一张商品卡。返回 True 表示这是第一次见到这个商品。"""
     now = now_iso()
     labels = detail.labels if detail else {}
+    labels_text = json.dumps(labels, ensure_ascii=False)
+    spec_text = detail.spec if detail else ""
+    card_pics = card.pics or ([card.pic] if card.pic else [])
+    pics_text = json.dumps(card_pics, ensure_ascii=False)
     with db() as conn:
-        existing = conn.execute("SELECT item_id FROM items WHERE item_id = ?", (card.item_id,)).fetchone()
+        existing = conn.execute(
+            "SELECT item_id, title, price, original_price, spec_key, labels_json, pics_json "
+            "FROM items WHERE item_id = ?",
+            (card.item_id,),
+        ).fetchone()
         is_new = existing is None
         if is_new:
             conn.execute(
@@ -181,16 +363,32 @@ def item_upsert_card(card: ItemCard, detail: Optional[ItemDetail] = None) -> boo
                 (
                     card.item_id, card.title, card.price, card.price_display, card.original_price,
                     card.area, card.seller_id, card.seller_nick, card.publish_at, now, now,
-                    json.dumps(card.pics or ([card.pic] if card.pic else []), ensure_ascii=False),
-                    json.dumps(card.tags, ensure_ascii=False),
-                    json.dumps(labels, ensure_ascii=False),
-                    detail.spec if detail else "", card.want_cnt, card.link,
+                    pics_text, json.dumps(card.tags, ensure_ascii=False), labels_text,
+                    spec_text, card.want_cnt, card.link,
                 ),
             )
         else:
+            material = (
+                _num_changed(existing["price"], card.price)
+                or _text_changed(existing["title"], card.title)
+                or (card.original_price is not None
+                    and _num_changed(existing["original_price"], card.original_price))
+                or bool(spec_text and (existing["spec_key"] or "") != spec_text)
+                or _labels_changed(existing["labels_json"], labels)
+            )
+            # 列表卡通常只有一张封面图，详情里有多张实拍；刷新列表时不能把详情图覆盖掉
+            try:
+                old_pics = json.loads(existing["pics_json"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                old_pics = []
+            merged_pics = list(dict.fromkeys([
+                *(old_pics if isinstance(old_pics, list) else []),
+                *card_pics,
+            ]))[:9]
+            merged_text = json.dumps(merged_pics, ensure_ascii=False) if card_pics else (
+                existing["pics_json"] or "[]"
+            )
             # 列表页没有描述和规格标签，不能在刷新列表卡时把它们抹掉
-            labels_text = json.dumps(labels, ensure_ascii=False)
-            spec_text = detail.spec if detail else ""
             conn.execute(
                 """UPDATE items SET title = ?, price = COALESCE(?, price),
                     price_display = COALESCE(NULLIF(?, ''), price_display), last_seen_at = ?,
@@ -199,17 +397,21 @@ def item_upsert_card(card: ItemCard, detail: Optional[ItemDetail] = None) -> boo
                     pics_json = CASE WHEN ? != '[]' THEN ? ELSE pics_json END,
                     tags_json = ?, want_cnt = ?, link = ?,
                     labels_json = CASE WHEN ? != '{}' THEN ? ELSE labels_json END,
-                    spec_key = CASE WHEN ? != '' THEN ? ELSE spec_key END
+                    spec_key = CASE WHEN ? != '' THEN ? ELSE spec_key END,
+                    -- 又出现在搜索结果里说明还在售：自动判定的已售标记自动撤销，人工标记保留
+                    sold_at = CASE WHEN sold_source = 'auto' THEN NULL ELSE sold_at END,
+                    sold_reason = CASE WHEN sold_source = 'auto' THEN NULL ELSE sold_reason END,
+                    sold_source = CASE WHEN sold_source = 'auto' THEN NULL ELSE sold_source END
                    WHERE item_id = ?""",
                 (
                     card.title, card.price, card.price_display, now, card.area,
-                    card.seller_nick, card.seller_id,
-                    json.dumps(card.pics or ([card.pic] if card.pic else []), ensure_ascii=False),
-                    json.dumps(card.pics or ([card.pic] if card.pic else []), ensure_ascii=False),
+                    card.seller_nick, card.seller_id, merged_text, merged_text,
                     json.dumps(card.tags, ensure_ascii=False), card.want_cnt, card.link,
                     labels_text, labels_text, spec_text, spec_text, card.item_id,
                 ),
             )
+            if material:
+                _mark_stale(conn, card.item_id)
     return is_new
 
 
@@ -219,11 +421,31 @@ def item_apply_detail(detail: ItemDetail, *, touch: bool = True) -> None:
     seller_id = detail.seller.seller_id if detail.seller else ""
     seller_nick = detail.seller.nick if detail.seller else ""
     with db() as conn:
+        old = conn.execute(
+            "SELECT title, desc, labels_json, spec_key, original_price, transport_fee, publish_at "
+            "FROM items WHERE item_id = ?",
+            (detail.item_id,),
+        ).fetchone()
+        material = False
+        if old is not None:
+            material = (
+                _text_changed(old["title"], detail.title or "")
+                or _text_changed(old["desc"], detail.desc or "")
+                or (detail.spec and (old["spec_key"] or "") != detail.spec)
+                or _labels_changed(old["labels_json"], detail.labels)
+                or (detail.original_price is not None
+                    and _num_changed(old["original_price"], detail.original_price))
+                or (detail.transport_fee is not None
+                    and _num_changed(old["transport_fee"], detail.transport_fee))
+                or _text_changed(old["publish_at"], detail.publish_at or "")
+            )
         conn.execute(
             f"""UPDATE items SET title = ?, desc = ?, labels_json = ?, spec_key = ?,
                 want_cnt = ?, browse_cnt = ?, collect_cnt = ?, transport_fee = ?, status = ?,
                 original_price = COALESCE(?, original_price), detail_json = ?,
+                publish_at = COALESCE(NULLIF(?, ''), publish_at),
                 detail_at = CASE WHEN ? THEN ? ELSE detail_at END,
+                status_checked_at = CASE WHEN ? THEN ? ELSE status_checked_at END,
                 pics_json = CASE WHEN ? != '[]' THEN ? ELSE pics_json END,
                 seller_id = CASE WHEN ? != '' THEN ? ELSE seller_id END,
                 seller_nick = CASE WHEN ? != '' THEN ? ELSE seller_nick END
@@ -234,13 +456,16 @@ def item_apply_detail(detail: ItemDetail, *, touch: bool = True) -> None:
                 detail.want_cnt, detail.browse_cnt, detail.collect_cnt, detail.transport_fee,
                 detail.status, detail.original_price,
                 json.dumps(detail.raw, ensure_ascii=False),
-                int(touch), now,
+                detail.publish_at or "",
+                int(touch), now, int(touch), now,
                 json.dumps(detail.images, ensure_ascii=False),
                 json.dumps(detail.images, ensure_ascii=False),
                 seller_id, seller_id, seller_nick, seller_nick,
                 detail.item_id,
             ),
         )
+        if material:
+            _mark_stale(conn, detail.item_id)
 
 
 def item_needs_detail(item: dict, ttl_hours: int) -> bool:
@@ -265,23 +490,124 @@ def item_set_spec(item_id: str, spec: str) -> None:
 
 
 def item_set_feedback(item_id: str, feedback: str, note: str = "") -> None:
+    """写反馈；标成「已成交」时顺带把商品从在售列表里收起。
+
+    这是用户自己下的结论，和平台复核分开记（sold_source='feedback'）：
+    取消成交标记、或改成其它反馈时，只有「因成交而收起」的商品会恢复在售。
+    """
     with db() as conn:
         conn.execute(
             "UPDATE items SET feedback = ?, feedback_note = ?, feedback_at = ? WHERE item_id = ?",
             (feedback or None, note, now_iso(), item_id),
         )
+    item_sync_feedback_sold(item_id, feedback == "deal")
 
 
-def items_list(
+def item_sync_feedback_sold(item_id: str, deal: bool) -> None:
+    item = item_get(item_id)
+    if item is None:
+        return
+    if deal:
+        if not item.get("sold_at"):
+            item_mark_sold(item_id, "已成交", source="feedback")
+    elif item.get("sold_source") == "feedback":
+        item_mark_active(item_id)
+
+
+# --------------------------------------------------------------------------- 在售状态
+def item_status_update(item_id: str, *, status: str = "", gone_reason: str = "",
+                       source: str = "auto") -> None:
+    """复核结果落库。
+
+    gone_reason 非空 → 标成已售/下架（只改展示状态，不删数据，历史和评分都还在）；
+    否则 → 记为在售，并撤销之前的**自动**误判（人工标记保留，需要手动恢复）。
+    """
+    stamp = now_iso()
+    with db() as conn:
+        if gone_reason:
+            conn.execute(
+                """UPDATE items SET sold_at = ?, sold_reason = ?, sold_source = ?,
+                   status_checked_at = ?,
+                   status = CASE WHEN ? != '' THEN ? ELSE status END
+                   WHERE item_id = ?""",
+                (stamp, gone_reason, source, stamp, status, status, item_id),
+            )
+        else:
+            conn.execute(
+                """UPDATE items SET status_checked_at = ?,
+                   status = CASE WHEN ? != '' THEN ? ELSE status END,
+                   sold_at = CASE WHEN sold_source = 'auto' THEN NULL ELSE sold_at END,
+                   sold_reason = CASE WHEN sold_source = 'auto' THEN NULL ELSE sold_reason END,
+                   sold_source = CASE WHEN sold_source = 'auto' THEN NULL ELSE sold_source END
+                   WHERE item_id = ?""",
+                (stamp, status, status, item_id),
+            )
+
+
+def item_mark_sold(item_id: str, reason: str = "已售出", source: str = "manual") -> None:
+    item_status_update(item_id, gone_reason=reason or "已售出", source=source)
+
+
+def item_mark_active(item_id: str) -> None:
+    """人工恢复在售：无条件清掉已售标记（包括之前人工标的）。"""
+    with db() as conn:
+        conn.execute(
+            """UPDATE items SET sold_at = NULL, sold_reason = NULL, sold_source = NULL,
+               status_checked_at = ? WHERE item_id = ?""",
+            (now_iso(), item_id),
+        )
+
+
+def items_status_candidates(
     *,
     watch_id: Optional[int] = None,
-    min_score: int = 0,
-    search: str = "",
-    limit: int = 60,
-    offset: int = 0,
-    order: str = "score",
-    feedback: str = "",
+    days: int = 30,
+    ttl_hours: int = 12,
+    stale_hours: int = 0,
+    limit: int = 40,
 ) -> list[dict]:
+    """在售状态复核候选：在库、未标记已售、最近出现过、且状态检查已过期。
+
+    按分数从高到低排。stale_hours > 0 时只挑「超过这么久没被搜索看到」的商品，
+    避免刚扫过的商品被重复检查。
+    """
+    now = datetime.now()
+    since = (now - timedelta(days=max(1, days))).isoformat(timespec="seconds")
+    checked_before = (now - timedelta(hours=max(0, ttl_hours))).isoformat(timespec="seconds")
+    seen_before = (now - timedelta(hours=max(0, stale_hours))).isoformat(timespec="seconds")
+    sql = """
+        SELECT i.item_id, i.title, i.price, i.publish_at, i.last_seen_at, i.status,
+               i.sold_at, i.sold_source, i.status_checked_at, i.detail_at,
+               COALESCE(s.score, 0) AS score, s.watch_id AS score_watch
+        FROM items i
+        LEFT JOIN scores s ON s.rowid = (
+            SELECT s2.rowid FROM scores s2
+            WHERE s2.item_id = i.item_id AND (? IS NULL OR s2.watch_id = ?)
+            ORDER BY s2.score DESC LIMIT 1
+        )
+        WHERE i.sold_at IS NULL
+          AND i.last_seen_at >= ?
+          AND i.last_seen_at <= ?
+          AND (? IS NULL OR s.watch_id IS NOT NULL)
+          AND (i.status_checked_at IS NULL OR i.status_checked_at <= ?)
+        ORDER BY COALESCE(s.score, 0) DESC, i.last_seen_at DESC
+        LIMIT ?
+    """
+    params: list[Any] = [watch_id, watch_id, since, seen_before, watch_id, checked_before, limit]
+    with db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_decode_item(row) for row in rows]
+
+
+def _items_filters(
+    *,
+    watch_id: Optional[int],
+    min_score: int,
+    search: str,
+    feedback: str,
+    include_gone: bool,
+    ai: str = "",
+) -> tuple[str, list[Any]]:
     where = ["1=1"]
     params: list[Any] = []
     if watch_id:
@@ -296,18 +622,67 @@ def items_list(
     if feedback:
         where.append("i.feedback = ?")
         params.append(feedback)
+    if ai in {"buy", "watch", "skip"}:
+        where.append("s.llm_verdict = ? AND COALESCE(s.llm_stale, 0) = 0")
+        params.append(ai)
+    elif ai == "none":
+        where.append("s.llm_verdict IS NULL")
+    elif ai == "stale":
+        where.append("s.llm_verdict IS NOT NULL AND COALESCE(s.llm_stale, 0) = 1")
+    elif ai == "conflict":
+        where.append(
+            "((COALESCE(s.llm_stale, 0) = 0 AND s.llm_verdict = 'skip' "
+            "AND COALESCE(s.score, 0) >= 65) OR "
+            "(COALESCE(s.llm_stale, 0) = 0 AND s.llm_verdict = 'buy' "
+            "AND COALESCE(s.score, 0) < 50))"
+        )
+    if not include_gone:
+        where.append("i.sold_at IS NULL")
+    return " AND ".join(where), params
+
+
+def items_list(
+    *,
+    watch_id: Optional[int] = None,
+    min_score: int = 0,
+    search: str = "",
+    limit: int = 60,
+    offset: int = 0,
+    order: str = "score",
+    feedback: str = "",
+    include_gone: bool = False,
+    ai: str = "",
+) -> list[dict]:
+    where_sql, params = _items_filters(
+        watch_id=watch_id, min_score=min_score, search=search,
+        feedback=feedback, include_gone=include_gone, ai=ai,
+    )
 
     order_sql = {
         "score": "COALESCE(s.score, 0) DESC, i.first_seen_at DESC",
+        # AI 优先：buy > watch > 未复核/过期 > skip；同档内先看 AI 综合分，再看规则分
+        "ai": """CASE
+                  WHEN COALESCE(s.llm_stale, 0) = 0 AND s.llm_verdict = 'buy' THEN 0
+                  WHEN COALESCE(s.llm_stale, 0) = 0 AND s.llm_verdict = 'watch' THEN 1
+                  WHEN s.llm_verdict IS NULL OR COALESCE(s.llm_stale, 0) = 1 THEN 2
+                  WHEN s.llm_verdict = 'skip' THEN 3
+                  ELSE 2 END ASC,
+                COALESCE(s.llm_ai_score, s.score, 0) DESC,
+                COALESCE(s.score, 0) DESC,
+                i.first_seen_at DESC""",
         "new": "i.first_seen_at DESC",
+        # 卖家发布时间优先：没有发布时间的退回「第一次被发现」的时间，不至于沉底
+        "publish": "COALESCE(NULLIF(i.publish_at, ''), i.first_seen_at) DESC, i.first_seen_at DESC",
         "price": "i.price ASC",
         "discount": "COALESCE(s.discount_pct, 0) DESC",
     }.get(order, "COALESCE(s.score, 0) DESC")
 
     sql = f"""
         SELECT i.*, s.score, s.verdict, s.discount_pct, s.market_median, s.market_count,
+               s.market_p25, s.market_p75, s.market_min, s.market_max, s.market_basis,
                s.spec_key AS score_spec, s.flags_json, s.reasons_json, s.breakdown_json,
-               s.llm_json, s.scored_at, s.watch_id AS score_watch,
+               s.llm_json, s.llm_verdict, s.llm_confidence, s.llm_ai_score, s.llm_stale,
+               s.llm_at, s.llm_error, s.scored_at, s.watch_id AS score_watch,
                se.credit_text AS seller_credit, se.reg_days AS seller_reg_days,
                se.reply_ratio AS seller_reply_ratio, se.item_count AS seller_item_count
         FROM items i
@@ -317,7 +692,7 @@ def items_list(
             WHERE s2.item_id = i.item_id AND (? IS NULL OR s2.watch_id = ?)
             ORDER BY s2.score DESC LIMIT 1
         )
-        WHERE {' AND '.join(where)}
+        WHERE {where_sql}
         ORDER BY {order_sql}
         LIMIT ? OFFSET ?
     """
@@ -327,15 +702,61 @@ def items_list(
     return [_decode_item(row) for row in rows]
 
 
-def items_count(watch_id: Optional[int] = None) -> int:
+def items_count(
+    watch_id: Optional[int] = None,
+    *,
+    min_score: int = 0,
+    search: str = "",
+    feedback: str = "",
+    include_gone: bool = True,
+    ai: str = "",
+) -> int:
+    """默认把已售/下架也算进总数（这是「库里有多少条」）；商品库按需传 include_gone=False。"""
+    where_sql, params = _items_filters(
+        watch_id=watch_id, min_score=min_score, search=search,
+        feedback=feedback, include_gone=include_gone, ai=ai,
+    )
+    sql = f"""
+        SELECT COUNT(*) AS n FROM (
+            SELECT i.item_id
+            FROM items i
+            LEFT JOIN scores s ON s.rowid = (
+                SELECT s2.rowid FROM scores s2
+                WHERE s2.item_id = i.item_id AND (? IS NULL OR s2.watch_id = ?)
+                ORDER BY s2.score DESC LIMIT 1
+            )
+            WHERE {where_sql}
+        )
+    """
+    params = [watch_id, watch_id, *params]
     with db() as conn:
-        if watch_id:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM scores WHERE watch_id = ?", (watch_id,)
-            ).fetchone()
-        else:
-            row = conn.execute("SELECT COUNT(*) AS n FROM items").fetchone()
+        row = conn.execute(sql, params).fetchone()
     return int(row["n"])
+
+
+def scores_llm_map(watch_id: int, item_ids: Iterable[str]) -> dict[str, dict]:
+    """一次取回一批商品的 AI 结论，供告警门控/列表展示，避免 N 次查询。"""
+    ids = [str(item_id) for item_id in item_ids if item_id]
+    if not ids:
+        return {}
+    placeholders = ",".join("?" * len(ids))
+    sql = (
+        "SELECT item_id, llm_verdict, llm_confidence, llm_ai_score, llm_stale, llm_at, llm_error "
+        f"FROM scores WHERE watch_id = ? AND item_id IN ({placeholders})"
+    )
+    with db() as conn:
+        rows = conn.execute(sql, (watch_id, *ids)).fetchall()
+    return {
+        row["item_id"]: {
+            "verdict": row["llm_verdict"],
+            "confidence": row["llm_confidence"],
+            "ai_score": row["llm_ai_score"],
+            "stale": bool(row["llm_stale"]),
+            "at": row["llm_at"],
+            "error": row["llm_error"] or "",
+        }
+        for row in rows
+    }
 
 
 def _decode_item(row: Any) -> dict:
@@ -351,6 +772,21 @@ def _decode_item(row: Any) -> dict:
             data["llm"] = json.loads(data["llm_json"])
         except json.JSONDecodeError:
             data["llm"] = None
+    if "llm_stale" in data:
+        data["llm_stale"] = bool(data["llm_stale"])
+    # 规则分与 AI 结论互相打架时，前后端都要能一眼看到
+    if "llm_verdict" in data:
+        verdict = data.get("llm_verdict")
+        score = data.get("score")
+        conflict = False
+        reason = ""
+        if verdict and not data.get("llm_stale") and score is not None:
+            if verdict == "skip" and score >= 65:
+                conflict, reason = True, f"规则分 {score} 看好，AI 判定放弃"
+            elif verdict == "buy" and score < 50:
+                conflict, reason = True, f"规则分只有 {score}，AI 判定值得买"
+        data["ai_conflict"] = conflict
+        data["ai_conflict_reason"] = reason
     return data
 
 
@@ -394,19 +830,130 @@ def snapshot_series(item_id: str) -> list[dict]:
 
 
 def market_prices(watch_id: int, days: int = 30) -> list[tuple[float, str]]:
-    """近 N 天该关注下见过的每个商品的最新价 + 规格指纹。"""
+    """近 N 天该关注下见过的每个商品的最新价 + 规格指纹。
+
+    已售/下架的商品不进基准：它们的成交价会把在售行情整体拉低。
+    标题未命中该关注关键词、或命中备注排除词的也不进：配件/跑偏结果会把中位价拉低。
+    """
     since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
     with db() as conn:
+        watch_row = conn.execute(
+            "SELECT keyword, note FROM watches WHERE id = ?", (watch_id,)
+        ).fetchone()
+        keyword = (watch_row["keyword"] if watch_row else "") or ""
+        note = (watch_row["note"] if watch_row else "") or ""
         rows = conn.execute(
-            """SELECT i.price AS price, i.spec_key AS spec_key
+            """SELECT i.price AS price, i.spec_key AS spec_key, i.title AS title
                FROM items i
-               WHERE i.price IS NOT NULL AND i.item_id IN (
+               WHERE i.price IS NOT NULL AND i.sold_at IS NULL AND i.item_id IN (
                    SELECT item_id FROM snapshots WHERE watch_id = ? AND seen_at >= ?
                )
                GROUP BY i.item_id""",
             (watch_id, since),
         ).fetchall()
-    return [(float(row["price"]), row["spec_key"] or "") for row in rows]
+    return [
+        (float(row["price"]), row["spec_key"] or "")
+        for row in rows
+        if title_hits_keyword(row["title"] or "", keyword, note)
+    ]
+
+
+def _spread(rows: list[Any], limit: int) -> list[Any]:
+    """等距抽样，保留最低价和最高价，避免竞品全落在某一个价位。"""
+    if len(rows) <= limit:
+        return rows
+    if limit <= 1:
+        return [rows[len(rows) // 2]]
+    step = (len(rows) - 1) / (limit - 1)
+    return [rows[round(index * step)] for index in range(limit)]
+
+
+def market_competitors(
+    watch_id: int,
+    *,
+    spec_key: str = "",
+    days: int = 30,
+    exclude_item_id: str = "",
+    limit: int = 6,
+    pool: int = 80,
+) -> list[dict]:
+    """同关注、近 N 天、同存储桶的在售竞品明细。
+
+    只进 AI prompt 做横向参照，不参与规则分；spec_key 为空时退化为该关注下全部在售。
+    """
+    from hunter.goofish import parsers
+
+    limit = max(1, min(int(limit or 6), 12))
+    since = (datetime.now() - timedelta(days=max(1, int(days)))).isoformat(timespec="seconds")
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT i.item_id, i.title, i.price, i.original_price, i.spec_key, i.labels_json,
+                      i.seller_nick, i.want_cnt, i.browse_cnt, i.collect_cnt, i.area, i.publish_at,
+                      i.transport_fee, i.first_seen_at,
+                      COALESCE(s.score, 0) AS score, s.verdict AS rule_verdict
+               FROM items i
+               LEFT JOIN scores s ON s.rowid = (
+                   SELECT s2.rowid FROM scores s2
+                   WHERE s2.item_id = i.item_id AND s2.watch_id = ?
+                   ORDER BY s2.score DESC LIMIT 1
+               )
+               WHERE i.sold_at IS NULL AND i.price IS NOT NULL AND i.price > 0
+                 AND i.item_id <> ?
+                 AND i.item_id IN (
+                     SELECT item_id FROM snapshots WHERE watch_id = ? AND seen_at >= ?
+                 )
+               GROUP BY i.item_id
+               ORDER BY i.price ASC
+               LIMIT ?""",
+            (watch_id, exclude_item_id or "", watch_id, since, max(limit, int(pool or 80))),
+        ).fetchall()
+    bucket = parsers.storage_bucket(spec_key)
+    rows = [row for row in rows if not bucket or parsers.storage_bucket(row["spec_key"] or "") == bucket]
+    return [_decode_item(row) for row in _spread(rows, limit)]
+
+
+def price_track(item_id: str, *, days: int = 60, max_points: int = 8) -> dict:
+    """把快照压成一段能给模型/前端看的轨迹；没有快照返回 samples=0。"""
+    since = (datetime.now() - timedelta(days=max(1, int(days)))).isoformat(timespec="seconds")
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT price, want_cnt, seen_at FROM snapshots "
+            "WHERE item_id = ? AND seen_at >= ? ORDER BY seen_at ASC",
+            (item_id, since),
+        ).fetchall()
+        item = conn.execute(
+            "SELECT price, want_cnt, first_seen_at FROM items WHERE item_id = ?", (item_id,)
+        ).fetchone()
+    if not rows:
+        return {"samples": 0}
+    prices = [float(row["price"]) for row in rows]
+    current = float(item["price"]) if item and item["price"] else prices[-1]
+    drops = sum(1 for before, after in zip(prices, prices[1:]) if after < before - 0.01)
+    rises = sum(1 for before, after in zip(prices, prices[1:]) if after > before + 0.01)
+    start = (item["first_seen_at"] if item else None) or rows[0]["seen_at"]
+    try:
+        list_days = max(0, (datetime.now() - datetime.fromisoformat(start)).days)
+    except (TypeError, ValueError):
+        list_days = 0
+    points = _spread(list(rows), max(2, min(int(max_points or 8), 20)))
+    return {
+        "samples": len(rows),
+        "first_price": prices[0],
+        "current_price": current,
+        "min_price": min(prices),
+        "max_price": max(prices),
+        "drop_count": drops,
+        "rise_count": rises,
+        "list_days": list_days,
+        "want_from": rows[0]["want_cnt"],
+        "want_to": rows[-1]["want_cnt"] if rows[-1]["want_cnt"] is not None else (
+            item["want_cnt"] if item else None
+        ),
+        "points": [
+            {"day": str(row["seen_at"])[5:10], "price": float(row["price"])}
+            for row in points
+        ],
+    }
 
 
 # --------------------------------------------------------------------------- 评分
@@ -415,19 +962,29 @@ def score_upsert(item_id: str, watch_id: int, result: ScoreResult) -> None:
     with db() as conn:
         conn.execute(
             """INSERT INTO scores(item_id, watch_id, score, verdict, market_median, market_p25,
-                market_count, discount_pct, spec_key, breakdown_json, flags_json, reasons_json,
-                scored_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                market_p75, market_min, market_max, market_basis, market_count, discount_pct,
+                spec_key, breakdown_json, flags_json, reasons_json, scored_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(item_id, watch_id) DO UPDATE SET
                  score = excluded.score, verdict = excluded.verdict,
                  market_median = excluded.market_median, market_p25 = excluded.market_p25,
+                 market_p75 = excluded.market_p75, market_min = excluded.market_min,
+                 market_max = excluded.market_max, market_basis = excluded.market_basis,
                  market_count = excluded.market_count, discount_pct = excluded.discount_pct,
                  spec_key = excluded.spec_key, breakdown_json = excluded.breakdown_json,
                  flags_json = excluded.flags_json, reasons_json = excluded.reasons_json,
+                 -- 市场基准明显漂移时旧 AI 结论不再成立；小幅波动不折腾
+                 llm_stale = CASE
+                   WHEN llm_verdict IS NOT NULL
+                    AND market_median IS NOT NULL AND excluded.market_median IS NOT NULL
+                    AND abs(excluded.market_median - market_median)
+                        > max(50, market_median * 0.02)
+                   THEN 1 ELSE llm_stale END,
                  scored_at = excluded.scored_at""",
             (
                 item_id, watch_id, result.score, result.verdict, market.median, market.p25,
-                market.count, result.discount_pct, result.spec_key,
+                market.p75, market.minimum, market.maximum, market.basis, market.count,
+                result.discount_pct, result.spec_key,
                 json.dumps(result.breakdown, ensure_ascii=False),
                 json.dumps(result.flags, ensure_ascii=False),
                 json.dumps(result.reasons, ensure_ascii=False), now_iso(),
@@ -435,11 +992,32 @@ def score_upsert(item_id: str, watch_id: int, result: ScoreResult) -> None:
         )
 
 
-def score_set_llm(item_id: str, watch_id: int, payload: dict) -> None:
+def score_set_llm(item_id: str, watch_id: int, payload: dict, *, input_hash: str = "") -> None:
+    """写 AI 结论。
+
+    成功（有合法 verdict）→ 覆盖派生列并清除过期标记；
+    失败（error/无 verdict）→ 只记错误与时间，保留上一份结论，避免一次失败把好结论清掉。
+    """
+    verdict = payload.get("verdict") or None
+    confidence = payload.get("confidence")
+    ai_score = payload.get("ai_score")
     with db() as conn:
         conn.execute(
-            "UPDATE scores SET llm_json = ? WHERE item_id = ? AND watch_id = ?",
-            (json.dumps(payload, ensure_ascii=False), item_id, watch_id),
+            """UPDATE scores SET
+                 llm_json = ?, llm_at = ?, llm_error = ?,
+                 llm_verdict    = COALESCE(?, llm_verdict),
+                 llm_confidence = COALESCE(?, llm_confidence),
+                 llm_ai_score   = COALESCE(?, llm_ai_score),
+                 llm_stale      = CASE WHEN ? IS NOT NULL THEN 0 ELSE llm_stale END,
+                 llm_input_hash = CASE WHEN ? <> '' THEN ? ELSE llm_input_hash END
+               WHERE item_id = ? AND watch_id = ?""",
+            (
+                json.dumps(payload, ensure_ascii=False), now_iso(),
+                payload.get("error") or "",
+                verdict, confidence, ai_score,
+                verdict, input_hash, input_hash,
+                item_id, watch_id,
+            ),
         )
 
 
@@ -451,9 +1029,74 @@ def score_get(item_id: str, watch_id: int) -> Optional[dict]:
     return _decode_item(row) if row else None
 
 
+def score_best_for_item(item_id: str) -> Optional[dict]:
+    """这条商品在所有关注下的最高分，手动 AI 复核默认用它。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM scores WHERE item_id = ? ORDER BY score DESC LIMIT 1", (item_id,)
+        ).fetchone()
+    return _decode_item(row) if row else None
+
+
+def scores_pending_llm(watch_id: int, min_score: int = 60, limit: int = 8) -> list[dict]:
+    """本关注下已过线、但没有成功结论或结论已过期的分数；过期的优先补。
+
+    已售/下架的商品不再浪费 AI 复核。
+    """
+    sql = """
+        SELECT sc.item_id, sc.watch_id, sc.score, sc.verdict, sc.market_median, sc.market_p25,
+               sc.market_p75, sc.market_min, sc.market_max, sc.market_basis, sc.market_count,
+               sc.discount_pct, sc.spec_key, sc.breakdown_json, sc.flags_json,
+               sc.reasons_json, sc.llm_json, sc.llm_verdict, sc.llm_stale,
+               sc.llm_error, sc.llm_at
+        FROM scores sc
+        JOIN items i ON i.item_id = sc.item_id
+        WHERE sc.watch_id = ?
+          AND i.sold_at IS NULL
+          AND sc.score >= ?
+          AND (sc.llm_verdict IS NULL OR sc.llm_stale = 1)
+        ORDER BY sc.llm_stale DESC, sc.score DESC
+        LIMIT ?
+    """
+    with db() as conn:
+        rows = conn.execute(sql, (watch_id, min_score, limit)).fetchall()
+    return [_decode_item(row) for row in rows]
+
+
 # --------------------------------------------------------------------------- 卖家
+def _crossed(old: Any, new: Any, threshold: float) -> bool:
+    """是否跨过某个阈值（比如「像商家」的在售件数分界）。"""
+    if old is None or new is None:
+        return False
+    return (float(old) < threshold) != (float(new) < threshold)
+
+
+def _seller_material_change(old: Any, seller: SellerInfo) -> bool:
+    """卖家画像变化到会影响判断时，才作废该卖家所有商品的 AI 结论。"""
+    if (old["credit_level"], old["credit_text"] or "", bool(old["zhima"]), bool(old["real_name"]),
+            old["city"] or "") != (
+            seller.credit_level, seller.credit_text or "", bool(seller.zhima),
+            bool(seller.real_name), seller.city or ""):
+        return True
+    if old["reply_ratio"] is not None and seller.reply_ratio is not None \
+            and abs(float(old["reply_ratio"]) - float(seller.reply_ratio)) >= 5:
+        return True
+    if old["good_ratio"] is not None and seller.good_ratio is not None \
+            and abs(float(old["good_ratio"]) - float(seller.good_ratio)) >= 3:
+        return True
+    return _crossed(old["item_count"], seller.item_count, 80) or _crossed(
+        old["item_count"], seller.item_count, 150
+    )
+
+
 def seller_upsert(seller: SellerInfo) -> None:
     with db() as conn:
+        old = conn.execute(
+            "SELECT credit_level, credit_text, zhima, real_name, city, reply_ratio, "
+            "good_ratio, item_count FROM sellers WHERE seller_id = ?",
+            (seller.seller_id,),
+        ).fetchone()
+        material = old is not None and _seller_material_change(old, seller)
         conn.execute(
             """INSERT INTO sellers(seller_id, nick, city, reg_days, item_count, sold_count,
                 credit_level, credit_text, zhima, real_name, reply_ratio, good_ratio, rate_total,
@@ -475,6 +1118,13 @@ def seller_upsert(seller: SellerInfo) -> None:
                 json.dumps(seller.raw, ensure_ascii=False), now_iso(),
             ),
         )
+        if material:
+            conn.execute(
+                "UPDATE scores SET llm_stale = 1 "
+                "WHERE llm_verdict IS NOT NULL AND COALESCE(llm_stale, 0) = 0 "
+                "AND item_id IN (SELECT item_id FROM items WHERE seller_id = ?)",
+                (seller.seller_id,),
+            )
 
 
 def seller_get(seller_id: str) -> Optional[dict]:
@@ -488,6 +1138,114 @@ def seller_get(seller_id: str) -> Optional[dict]:
     except json.JSONDecodeError:
         data["tags"] = []
     return data
+
+
+# --------------------------------------------------------------------------- AI 对话
+def followup_add(item_id: str, watch_id: Optional[int], role: str, text: str,
+                 payload: Optional[dict] = None) -> int:
+    with db() as conn:
+        cursor = conn.execute(
+            "INSERT INTO ai_followups(item_id, watch_id, role, text, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (item_id, watch_id, role, text[:4000],
+             json.dumps(payload or {}, ensure_ascii=False), now_iso()),
+        )
+        return int(cursor.lastrowid)
+
+
+def followups_for_item(item_id: str, watch_id: Optional[int] = None,
+                       limit: int = 30) -> list[dict]:
+    sql = "SELECT * FROM ai_followups WHERE item_id = ?"
+    params: list[Any] = [item_id]
+    if watch_id is not None:
+        sql += " AND watch_id = ?"
+        params.append(watch_id)
+    sql += " ORDER BY id ASC LIMIT ?"
+    params.append(max(1, limit))
+    with db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    out: list[dict] = []
+    for row in rows:
+        entry = dict(row)
+        try:
+            entry["payload"] = json.loads(entry.pop("payload_json", None) or "{}")
+        except json.JSONDecodeError:
+            entry["payload"] = {}
+        out.append(entry)
+    return out
+
+
+# --------------------------------------------------------------------------- 消息审计
+def _decode_message(row: Any) -> dict:
+    data = dict(row)
+    try:
+        data["raw"] = json.loads(data.get("raw_json") or "{}")
+    except json.JSONDecodeError:
+        data["raw"] = {}
+    return data
+
+
+def message_add(
+    *,
+    item_id: str,
+    text: str,
+    status: str,
+    account: str = "",
+    seller_id: str = "",
+    seller_nick: str = "",
+    reason: str = "",
+    chat_url: str = "",
+    mode: str = "",
+    waited_ms: int = 0,
+    screenshot: str = "",
+    raw: Optional[dict] = None,
+    request_id: Optional[str] = None,
+) -> Optional[int]:
+    """写一条发送审计。request_id 重复时返回 None，调用方据此判定幂等命中。"""
+    rid = (request_id or "").strip() or None
+    with db() as conn:
+        cursor = conn.execute(
+            """INSERT INTO messages(request_id, item_id, account, seller_id, seller_nick, text,
+                status, reason, chat_url, mode, waited_ms, screenshot, raw_json, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(request_id) DO NOTHING""",
+            (
+                rid, item_id, account, seller_id, seller_nick, text,
+                status, reason, chat_url, mode, int(waited_ms), screenshot,
+                json.dumps(raw or {}, ensure_ascii=False), now_iso(),
+            ),
+        )
+        if cursor.rowcount == 0:
+            return None
+        return int(cursor.lastrowid)
+
+
+def message_by_request(request_id: str) -> Optional[dict]:
+    rid = (request_id or "").strip()
+    if not rid:
+        return None
+    with db() as conn:
+        row = conn.execute("SELECT * FROM messages WHERE request_id = ?", (rid,)).fetchone()
+    return _decode_message(row) if row else None
+
+
+def messages_for_item(item_id: str, limit: int = 5) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE item_id = ? ORDER BY id DESC LIMIT ?",
+            (item_id, max(1, limit)),
+        ).fetchall()
+    return [_decode_message(row) for row in rows]
+
+
+def message_last_sent_at(account: str) -> Optional[str]:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT created_at FROM messages WHERE account = ? AND status = 'sent' "
+            "ORDER BY id DESC LIMIT 1",
+            (account,),
+        ).fetchone()
+    return row["created_at"] if row else None
 
 
 # --------------------------------------------------------------------------- 告警与运行
@@ -565,6 +1323,10 @@ def overview_stats() -> dict:
     today = datetime.now().strftime("%Y-%m-%d")
     with db() as conn:
         total_items = conn.execute("SELECT COUNT(*) AS n FROM items").fetchone()["n"]
+        active_items = conn.execute(
+            "SELECT COUNT(*) AS n FROM items WHERE sold_at IS NULL"
+        ).fetchone()["n"]
+        sold_items = int(total_items) - int(active_items)
         today_items = conn.execute(
             "SELECT COUNT(*) AS n FROM items WHERE first_seen_at LIKE ?", (f"{today}%",)
         ).fetchone()["n"]
@@ -574,19 +1336,29 @@ def overview_stats() -> dict:
         alerts_today = conn.execute(
             "SELECT COUNT(*) AS n FROM alerts WHERE created_at LIKE ? AND ok = 1", (f"{today}%",)
         ).fetchone()["n"]
-        avg_score = conn.execute("SELECT AVG(score) AS s FROM scores").fetchone()["s"]
+        avg_score = conn.execute(
+            """SELECT AVG(score) AS s FROM scores s JOIN items i ON i.item_id = s.item_id
+               WHERE i.sold_at IS NULL"""
+        ).fetchone()["s"]
         by_verdict = {
             row["verdict"]: row["n"]
-            for row in conn.execute("SELECT verdict, COUNT(*) AS n FROM scores GROUP BY verdict")
+            for row in conn.execute(
+                """SELECT s.verdict, COUNT(*) AS n FROM scores s
+                   JOIN items i ON i.item_id = s.item_id
+                   WHERE i.sold_at IS NULL GROUP BY s.verdict"""
+            )
         }
         last_run = conn.execute("SELECT started_at, status FROM runs ORDER BY id DESC LIMIT 1").fetchone()
         watch_count = conn.execute("SELECT COUNT(*) AS n FROM watches WHERE enabled = 1").fetchone()["n"]
         best = conn.execute(
             """SELECT i.title, i.price, s.score FROM scores s JOIN items i ON i.item_id = s.item_id
+               WHERE i.sold_at IS NULL
                ORDER BY s.score DESC, s.discount_pct DESC LIMIT 1"""
         ).fetchone()
     return {
         "total_items": int(total_items),
+        "active_items": int(active_items),
+        "sold_items": sold_items,
         "today_items": int(today_items),
         "today_runs": int(today_runs),
         "alerts_today": int(alerts_today),

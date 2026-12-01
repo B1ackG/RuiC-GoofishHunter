@@ -50,6 +50,49 @@ VERDICT_HOLD = "观望"
 VERDICT_SKIP = "放弃"
 
 
+def _fold_keyword_text(text: str) -> str:
+    """小写，并把全角加号收成 ASCII，方便对上闲鱼标题里的 E＋。"""
+    return (text or "").replace("＋", "+").lower()
+
+
+_EXCLUDE_PREFIXES = ("不要", "别", "非")
+
+
+def keyword_tokens(keyword: str) -> list[str]:
+    return [token for token in re.split(r"\s+", _fold_keyword_text(keyword).strip()) if token]
+
+
+def exclude_tokens(note: str) -> list[str]:
+    """备注里的排除词：丢掉词头「不要 / 别 / 非」，剥一次最长前缀。"""
+    tokens: list[str] = []
+    for raw in re.split(r"[\s,，、]+", _fold_keyword_text(note).strip()):
+        if not raw:
+            continue
+        token = raw
+        for prefix in _EXCLUDE_PREFIXES:
+            if token.startswith(prefix) and token != prefix:
+                token = token[len(prefix):]
+                break
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def title_hits_keyword(title: str, keyword: str, note: str = "") -> bool:
+    """标题是否命中关注：关键词须全中，备注排除词出现任一则未命中。
+
+    关键词和备注都空时视为命中（不过滤、不扣分）。
+    """
+    haystack = _fold_keyword_text(title)
+    tokens = keyword_tokens(keyword)
+    if tokens and not all(token in haystack for token in tokens):
+        return False
+    banned = exclude_tokens(note)
+    if any(token in haystack for token in banned):
+        return False
+    return True
+
+
 def condition_grade(labels: dict[str, str], desc: str = "") -> tuple[float, str]:
     label_text = (labels.get("成色") or "").strip()
     haystack = f"{label_text} {desc[:120]}"
@@ -158,6 +201,7 @@ def score_item(
     want_cnt: Optional[int] = None,
     transport_fee: Optional[float] = None,
     keyword: str = "",
+    note: str = "",
     spec: str = "",
 ) -> ScoreResult:
     labels = labels or {}
@@ -172,16 +216,16 @@ def score_item(
         breakdown["价格"] = 0
         reasons.append(f"市场样本不足（{market.basis}），价格暂时无法比较")
     elif discount >= 0:
-        points = min(32.0, discount / 25 * 32)      # 低于中位 25% 就吃满
+        points = min(32.0, discount / 25 * 32)      # 低于下四分位 25% 就吃满
         breakdown["价格"] = round(points, 1)
         reasons.append(
-            f"比{market.basis.split(' · ')[0]} 中位价低 {discount:.1f}%"
-            f"（¥{price:,.0f} vs ¥{market.median:,.0f}）"
+            f"比{market.basis.split(' · ')[0]} 下四分位低 {discount:.1f}%"
+            f"（¥{price:,.0f} vs ¥{market.p25:,.0f}）"
         )
     else:
         points = max(-30.0, discount * 1.2)
         breakdown["价格"] = round(points, 1)
-        reasons.append(f"比中位价高 {abs(discount):.1f}%，不是捡漏价")
+        reasons.append(f"比下四分位高 {abs(discount):.1f}%，不是捡漏价")
     score += breakdown["价格"]
 
     # 2) 成色
@@ -274,13 +318,12 @@ def score_item(
         breakdown["整机"] = -45
         hard = True
 
-    # 8) 标题与关键词是否对得上
-    if keyword:
-        tokens = [token for token in re.split(r"\s+", keyword.strip().lower()) if len(token) >= 3]
-        if tokens and not any(token in title.lower() for token in tokens):
-            flags.append("标题未命中关键词")
-            score -= 8
-            breakdown["匹配"] = -8
+    # 8) 标题与关键词 / 备注排除词是否对得上
+    if not title_hits_keyword(title, keyword, note):
+        flags.append("标题未命中关键词")
+        reasons.append("标题未命中关注词，或含备注里不要的词")
+        score -= 25
+        breakdown["匹配"] = -25
 
     final = int(max(0, min(100, round(score))))
     # 成色是硬约束：7 成新的机器再便宜也不该排在「强烈推荐」

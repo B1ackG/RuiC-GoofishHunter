@@ -32,7 +32,8 @@ def test_discount_and_not_ready():
     samples = [(2000, ""), (2500, ""), (3000, "")]
     market = build_market(samples, min_samples=3)
     assert market.ready
-    assert market.discount_pct(2000) == 20.0
+    assert market.p25 == 2250
+    assert market.discount_pct(2000) == 11.1
     empty = build_market([], min_samples=3)
     assert not empty.ready
     assert empty.discount_pct(1000) is None

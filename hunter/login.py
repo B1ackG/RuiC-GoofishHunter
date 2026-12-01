@@ -19,17 +19,28 @@ async def interactive_login(
     poll: float = 2.0,
 ) -> dict:
     BUS.emit("info", f"正在打开登录窗口（{account}），请在浏览器里扫码…", account=account)
-    # 扫码必须看得见：以可见模式建上下文（如果之前是后台窗口，会自动重建成可见）
+    # 先清掉上一轮被关掉的窗口 / 无头残留，再开一个新的可见窗口
+    await hub.restart(account)
     ctx = await hub.context(account, headless=False, minimized=False)
     page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    await hub.raise_window(account)
     try:
         await page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"打开页面失败：{exc}"}
+    await hub.raise_window(account)
 
     waited = 0.0
     while waited < timeout:
+        if page.is_closed() or not hub.window_alive(account):
+            BUS.emit("error", "登录窗口已关闭，请再点一次「打开登录窗口」", account=account)
+            await hub.restart(account)
+            return {"ok": False, "error": "登录窗口已关闭，请再点一次「打开登录窗口」"}
         state = await hub.login_state(account)
+        if state.get("window_closed"):
+            BUS.emit("error", "登录窗口已关闭，请再点一次「打开登录窗口」", account=account)
+            await hub.restart(account)
+            return {"ok": False, "error": "登录窗口已关闭，请再点一次「打开登录窗口」"}
         if state["logged_in"]:
             await page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
             await asyncio.sleep(1.5)
@@ -42,6 +53,7 @@ async def interactive_login(
         await asyncio.sleep(poll)
         waited += poll
         if int(waited) % 30 == 0:
+            await hub.raise_window(account)
             BUS.emit("info", f"仍在等待扫码（已等 {int(waited)} 秒）", account=account)
     BUS.emit("error", "登录超时，窗口未检测到登录态", account=account)
     return {"ok": False, "error": "登录超时"}

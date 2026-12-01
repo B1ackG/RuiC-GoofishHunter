@@ -6,7 +6,9 @@ import {
   getSettings,
   importLogin,
   putSettings,
+  restartService,
   startLogin,
+  waitUntilHealthy,
   type Account,
   type ImportResult,
   type SettingsResult,
@@ -47,6 +49,7 @@ const importAccount = ref('')
 const importPath = ref('')
 const importing = ref(false)
 const importNote = ref<{ tone: 'ok' | 'error'; text: string } | null>(null)
+const restarting = ref(false)
 
 const timers = new Set<number>()
 
@@ -68,6 +71,12 @@ const defaults: Record<string, string> = {
   wecom_url: '',
   quiet_hours: '23:30-08:00',
   llm_enabled: '1',
+  llm_auto: '0',
+  llm_gate_alerts: '1',
+  llm_competitor_n: '6',
+  llm_vision_enabled: '1',
+  llm_max_images: '3',
+  contact_enabled: '0',
   llm_base_url: 'https://api.deepseek.com',
   llm_model: 'deepseek-flash',
   llm_top_n: '8',
@@ -167,11 +176,59 @@ function saveNotify(): Promise<void> {
 }
 
 function saveAi(): Promise<void> {
-  return saveBlock('AI 设置', ['llm_enabled', 'llm_base_url', 'llm_model', 'llm_api_key', 'llm_top_n', 'min_samples'])
+  return saveBlock('AI 设置', ['llm_enabled', 'llm_auto', 'llm_gate_alerts', 'llm_competitor_n',
+    'llm_vision_enabled', 'llm_max_images', 'llm_base_url', 'llm_model', 'llm_api_key',
+    'llm_top_n', 'min_samples', 'contact_enabled'])
 }
 
 function setLlmEnabled(value: boolean): void {
   form.llm_enabled = value ? '1' : '0'
+}
+
+function setLlmAuto(value: boolean): void {
+  form.llm_auto = value ? '1' : '0'
+}
+
+function setLlmVision(value: boolean): void {
+  form.llm_vision_enabled = value ? '1' : '0'
+}
+
+// 门控影响「会不会收到推送」，和写操作开关一样拨动即存，避免以为开了其实没保存
+const gateSaving = ref(false)
+
+async function setLlmGate(value: boolean): Promise<void> {
+  if (gateSaving.value) return
+  const previous = form.llm_gate_alerts
+  form.llm_gate_alerts = value ? '1' : '0'
+  gateSaving.value = true
+  try {
+    await putSettings({ llm_gate_alerts: form.llm_gate_alerts })
+    toast.success(value ? '已开启：AI 判定放弃时不推送' : '已关闭 AI 推送门控')
+  } catch (problem) {
+    form.llm_gate_alerts = previous
+    toast.error(errorMessage(problem))
+  } finally {
+    gateSaving.value = false
+  }
+}
+
+// 写操作的开关不能等「保存 AI 设置」：拨一下就落库，失败再拨回去
+const contactSaving = ref(false)
+
+async function setContactEnabled(value: boolean): Promise<void> {
+  if (contactSaving.value) return
+  const previous = form.contact_enabled
+  form.contact_enabled = value ? '1' : '0'
+  contactSaving.value = true
+  try {
+    await putSettings({ contact_enabled: form.contact_enabled })
+    toast.success(value ? '已开启「允许给卖家发消息」' : '已关闭「允许给卖家发消息」')
+  } catch (problem) {
+    form.contact_enabled = previous
+    toast.error(errorMessage(problem))
+  } finally {
+    contactSaving.value = false
+  }
 }
 
 function phaseTone(phase: string): 'ok' | 'error' | 'info' {
@@ -245,6 +302,25 @@ async function doImport(): Promise<void> {
   }
 }
 
+async function restartHunter(): Promise<void> {
+  if (restarting.value) return
+  restarting.value = true
+  toast.info('正在重启服务，页面会停一两秒')
+  try {
+    await restartService()
+  } catch {
+    // 进程已经在关，连不上是正常的
+  }
+  const ok = await waitUntilHealthy()
+  if (ok) {
+    toast.success('服务已重启')
+    window.location.reload()
+    return
+  }
+  restarting.value = false
+  toast.error('重启超时。到终端里看一眼，或手动 python -m hunter serve')
+}
+
 onBeforeUnmount(() => {
   for (const id of timers) window.clearTimeout(id)
   timers.clear()
@@ -284,6 +360,26 @@ onBeforeUnmount(() => {
       <section class="surface-card mt-4 p-5 lg:p-6">
         <div class="flex flex-wrap items-end justify-between gap-3">
           <div>
+            <h2 class="font-display text-[17px] font-semibold text-ink">本机服务</h2>
+            <p class="mt-1 max-w-[62ch] text-[11.5px] leading-relaxed text-ink-2">
+              Python 代码改过之后必须重启才会生效。点一下会关掉当前进程再拉起来，浏览器登录态还在。
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="restarting"
+            @click="restartHunter"
+          >
+            <Icon :name="restarting ? 'loader' : 'refresh'" :size="13" :class="restarting ? 'spin' : ''" />
+            {{ restarting ? '正在重启…' : '重启服务' }}
+          </button>
+        </div>
+      </section>
+
+      <section class="surface-card mt-4 p-5 lg:p-6">
+        <div class="flex flex-wrap items-end justify-between gap-3">
+          <div>
             <h2 class="font-display text-[17px] font-semibold text-ink">闲鱼账号</h2>
             <p class="mt-1 text-[11.5px] leading-relaxed text-ink-2">
               扫码一次，登录态存在本机的 profile 目录里。失效了再点一次就行。
@@ -315,7 +411,6 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn-primary"
-              :disabled="loginPhase[newAccountName]?.phase === 'waiting'"
               @click="startAccountLogin(newAccountName)"
             >
               <Icon v-if="loginPhase[newAccountName]?.phase === 'waiting'" name="loader" :size="13" class="spin" />
@@ -323,7 +418,7 @@ onBeforeUnmount(() => {
               <Icon v-else name="scan" :size="13" />
               {{
                 loginPhase[newAccountName]?.phase === 'waiting'
-                  ? '等待扫码…'
+                  ? '重新打开窗口'
                   : loginPhase[newAccountName]?.phase === 'ok'
                     ? '已登录'
                     : '打开登录窗口'
@@ -368,7 +463,6 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="btn btn-ghost btn-sm h-8"
-                :disabled="loginPhase[account.name]?.phase === 'waiting'"
                 @click="startAccountLogin(account.name)"
               >
                 <Icon v-if="loginPhase[account.name]?.phase === 'waiting'" name="loader" :size="12" class="spin" />
@@ -376,7 +470,7 @@ onBeforeUnmount(() => {
                 <Icon v-else name="scan" :size="12" />
                 {{
                   loginPhase[account.name]?.phase === 'waiting'
-                    ? '等待扫码…'
+                    ? '重新打开窗口'
                     : loginPhase[account.name]?.phase === 'ok'
                       ? '已登录'
                       : '打开登录窗口'
@@ -525,7 +619,7 @@ onBeforeUnmount(() => {
           <div>
             <h2 class="font-display text-[17px] font-semibold text-ink">AI 与阈值</h2>
             <p class="mt-1 text-[11.5px] leading-relaxed text-ink-2">
-              AI 只对过线候选复核，失败不影响采集；阈值决定市场统计多可信才算数。
+              默认纯手动：在商品详情里点「让 AI 复核」只分析那一条。打开自动复核后，才会每轮挑 ≥60 分的前 N 条送 AI；阈值决定市场统计多可信才算数。
             </p>
           </div>
         </div>
@@ -547,6 +641,82 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div class="mt-4 flex items-center justify-between gap-4 border-b border-line pb-3.5">
+          <div>
+            <p class="text-[12.5px] text-ink">自动复核头部候选</p>
+            <p class="mt-0.5 text-[10.5px] text-muted">关掉后不再每轮自动调用，只在商品详情里手动复核单条</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[10.5px]" :class="form.llm_auto === '1' ? 'text-jade' : 'text-muted'">
+              {{ form.llm_auto === '1' ? '开' : '关' }}
+            </span>
+            <Toggle
+              :model-value="form.llm_auto === '1'"
+              label="自动 AI 复核"
+              @update:model-value="setLlmAuto"
+            />
+          </div>
+        </div>
+
+        <div class="mt-4 flex items-center justify-between gap-4 border-b border-line pb-3.5">
+          <div>
+            <p class="text-[12.5px] text-ink">让 AI 看实拍图</p>
+            <p class="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+              把商品图片一起发给多模态模型，核对成色、接口和拆修痕迹；模型不支持图片时会自动退回纯文字
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[10.5px]" :class="form.llm_vision_enabled === '1' ? 'text-jade' : 'text-muted'">
+              {{ form.llm_vision_enabled === '1' ? '开' : '关' }}
+            </span>
+            <Toggle
+              :model-value="form.llm_vision_enabled === '1'"
+              label="让 AI 看实拍图"
+              @update:model-value="setLlmVision"
+            />
+          </div>
+        </div>
+
+        <div class="mt-4 flex items-center justify-between gap-4 border-b border-line pb-3.5">
+          <div>
+            <p class="text-[12.5px] text-ink">AI 否决时不再推送</p>
+            <p class="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+              只拦「有最新结论、判定放弃、置信度 ≥0.6」的条目；没复核过或结论过期的一律照推
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[10.5px]" :class="form.llm_gate_alerts === '1' ? 'text-jade' : 'text-muted'">
+              {{ gateSaving ? '保存中…' : form.llm_gate_alerts === '1' ? '开' : '关' }}
+            </span>
+            <Toggle
+              :model-value="form.llm_gate_alerts === '1'"
+              :disabled="gateSaving"
+              label="AI 否决时不再推送"
+              @update:model-value="setLlmGate"
+            />
+          </div>
+        </div>
+
+        <div class="mt-4 flex items-center justify-between gap-4 border-b border-line pb-3.5">
+          <div>
+            <p class="text-[12.5px] text-ink">允许给卖家发消息 <span class="text-[10px] text-red">写操作</span></p>
+            <p class="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+              默认关，拨动开关即保存。打开后才能在商品详情里把「该问卖家什么」一键发给卖家；用你的闲鱼账号真实发送、无法撤回，过于频繁可能被平台限制或封号
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[10.5px]" :class="form.contact_enabled === '1' ? 'text-red' : 'text-muted'">
+              {{ contactSaving ? '保存中…' : form.contact_enabled === '1' ? '开' : '关' }}
+            </span>
+            <Toggle
+              :model-value="form.contact_enabled === '1'"
+              :disabled="contactSaving"
+              label="允许给卖家发消息"
+              @update:model-value="setContactEnabled"
+            />
+          </div>
+        </div>
+
         <div class="mt-4 grid gap-4 sm:grid-cols-2">
           <FormField label="Base URL" help="兼容 /chat/completions 的地址" class="sm:col-span-2">
             <input v-model="form.llm_base_url" class="field font-mono text-[12px]" placeholder="https://api.deepseek.com" />
@@ -563,11 +733,17 @@ onBeforeUnmount(() => {
               autocomplete="off"
             />
           </FormField>
-          <FormField label="每轮复核条数" help="按分数取前 N 条送 AI">
+          <FormField label="每轮复核条数" help="只在自动复核开启时生效，按分数取前 N 条">
             <input v-model="form.llm_top_n" type="number" min="0" class="field num" />
           </FormField>
           <FormField label="最少样本数" help="市场样本少于这个数就不比价">
             <input v-model="form.min_samples" type="number" min="1" class="field num" />
+          </FormField>
+          <FormField label="竞品条数" help="每次复核带几条同规格竞品进 prompt（1-8），越多越准也越费 token">
+            <input v-model="form.llm_competitor_n" type="number" min="1" max="8" class="field num" />
+          </FormField>
+          <FormField label="实拍图张数" help="每次最多带几张图（0-5）；越多越准也越费 token">
+            <input v-model="form.llm_max_images" type="number" min="0" max="5" class="field num" />
           </FormField>
         </div>
 
