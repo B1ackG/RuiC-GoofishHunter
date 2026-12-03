@@ -7,6 +7,8 @@ from hunter.goofish import parsers
 from hunter.goofish.query import SearchQuery
 from hunter.goofish.session import (
     SELLER_HEAD_API,
+    SELLER_ITEM_API,
+    SELLER_RATE_API,
     BrowserHub,
 )
 from hunter.models import ItemCard, ItemDetail, SellerInfo
@@ -51,3 +53,48 @@ class GoofishAPI:
     async def seller_head(self, seller_id: str) -> Optional[SellerInfo]:
         payload = await self.hub.soft_call(self.account, SELLER_HEAD_API, {"userId": str(seller_id)})
         return parsers.parse_seller_head(payload) if payload else None
+
+    async def seller_profile(self, seller_id: str, *, pages: int = 2) -> Optional[dict]:
+        """只给过线/AI 复核的商品补在售列表和评价，失败当没有。"""
+        pages = max(1, min(int(pages or 2), 3))
+        listings: list[dict] = []
+        ratings: list[dict] = []
+        fetched = False
+        more_items = True
+        more_rates = True
+        for page in range(1, pages + 1):
+            if more_items:
+                payload = await self.hub.soft_call(
+                    self.account,
+                    SELLER_ITEM_API,
+                    {"needGroupInfo": True, "pageNumber": page, "userId": str(seller_id)},
+                )
+                if payload is not None:
+                    fetched = True
+                    batch, more_items = parsers.parse_seller_items(payload)
+                    listings.extend(batch)
+                else:
+                    more_items = False
+            if more_rates:
+                payload = await self.hub.soft_call(
+                    self.account,
+                    SELLER_RATE_API,
+                    {"pageNumber": page, "userId": str(seller_id), "rowsPerPage": 20},
+                )
+                if payload is not None:
+                    fetched = True
+                    batch, more_rates = parsers.parse_seller_ratings(payload)
+                    ratings.extend(batch)
+                else:
+                    more_rates = False
+            if not more_items and not more_rates:
+                break
+        if not fetched:
+            return None
+        stats = parsers.seller_reputation(ratings)
+        return {
+            "listings": listings[:40],
+            "ratings": ratings[:40],
+            "summary": parsers.seller_story(listings, ratings, stats),
+            **stats,
+        }

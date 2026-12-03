@@ -1,0 +1,27 @@
+{
+  "ok": true,
+  "ret": ["SUCCESS::调用成功"],
+  "data": {
+    "nextPage": false,
+    "cardList": [
+      {
+        "cardData": {
+          "id": "1001",
+          "title": "vivo X200 Pro 16+512 国行",
+          "priceInfo": {"price": "2200"},
+          "picInfo": {"picUrl": "https://example.com/a.jpg"},
+          "itemStatus": 0
+        }
+      },
+      {
+        "cardData": {
+          "id": "1002",
+          "title": "配件盒",
+          "priceInfo": {"price": "50"},
+          "picInfo": {"picUrl": ""},
+          "itemStatus": 1
+        }
+      }
+    ]
+  }
+}

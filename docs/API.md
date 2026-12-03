@@ -26,20 +26,34 @@
 
 ```json
 {
-  "id": 1, "name": "vivo X200 Pro", "keyword": "vivo x200 pro", "account_id": null,
+  "id": 1, "name": "vivo X200 Pro", "keyword": "16+512 国行", "account_id": null,
   "sort": "newest", "pages": 2, "page_size": 30,
   "personal_only": true, "free_shipping": true,
   "min_price": null, "max_price": null, "min_score": 60, "interval_sec": 300,
-  "enabled": true, "use_llm": true, "notify": true, "note": "",
+  "enabled": true, "use_llm": true, "notify": true, "note": "", "ai_criteria": "",
   "created_at": "...", "last_run_at": "...", "next_run_at": "...",
   "item_count": 42, "last_run": {<run 对象>} | null
 }
 ```
 
-- `POST /api/watches` body = 名称/关键词/筛选/间隔等（name、keyword 必填），返回创建后的对象。
-- `PATCH /api/watches/{id}` 局部更新。
-- `DELETE /api/watches/{id}` → 204。
+- `POST /api/watches` body = 商品名/商品属性/筛选/间隔等（`name` 必填，`keyword` 可空）。
+  `name` 只用于闲鱼模糊搜索；`keyword` 是商品属性（空格/逗号分隔），搜索时拼在名称后面，
+  本地评分只判定这些属性：写了别的规格（2K↔1080P、144Hz↔60Hz、16寸↔13.3寸）或多数对不上
+  按另一台机器处理（-30、封顶 45、不与行情比价），少数没写 -8/项（上限 -16）。
+  `ai_criteria` 只给过线后的 AI 复核看，不参与规则打分；改过会把该关注下已有 AI 结论标成过期。
+- `POST /api/watches/generate-criteria` body `{"name","keyword","note"}` → `{"criteria":"..."}`：
+  用当前 AI 配置按商品名生成一份分析标准，不落库。无 Key 时 400。
+- `PATCH /api/watches/{id}` 局部更新。若 `keyword`（商品属性）发生变化，会自动把本关注下
+  不再命中新属性的旧商品移除：只删本关注的评分/快照/告警/AI 对话，独占旧商品连同 `items`
+  和聊天记录删除，仍被其他关注引用的商品只解除本关注关联。响应额外带
+  `pruned: {"removed": 3, "removed_links": 7, "deleted_items": 2, "kept_shared": 1}`。
+- `DELETE /api/watches/{id}` → 204。只删关注本身，已抓商品仍留在商品库。
 - `POST /api/watches/{id}/run` → `{"started": true}`（后台异步跑，进度看 `/api/events`）。
+- `GET /api/watches/{id}/items/summary` → `{"items": 42, "exclusive": 10, "shared": 32}`：
+  该关注下保存的商品总数，以及其中只属于这个关注、可以彻底删除的数量。
+- `DELETE /api/watches/{id}/items` → `{"deleted_items": 10, "deleted_links": 55, "kept_shared": 32}`：
+  清空该关注保存的商品。只会删除本关注的评分/快照/告警/AI 对话；商品如果还属于其他关注就保留，
+  只有没有任何关注再引用的商品才从 `items` 删除（同时删除聊天记录）。扫描/复核进行中返回 409。
 
 `POST /api/preview` body 同创建关注，返回试抓结果（不落库）：
 
@@ -93,7 +107,7 @@
 `GET /api/items/{item_id}?watch_id=1` →
 `{"item": {...}, "scores": [...], "selected_score": {...}, "snapshots": [...], "seller": {...},
 "messages": [...], "followups": [...], "market": {...}, "price_track": {...},
-"competitors": [...], "prompt_version": "hunter-adj-3"}`
+"competitors": [...], "prompt_version": "hunter-adj-4"}`
 
 - `selected_score`：传 `watch_id` 时取该关注下的评分；该关注没给这条打过分则为 `null`
   （不会退回别的关注）。不传时取分数最高的那条。
@@ -122,7 +136,8 @@
 `POST /api/items/{item_id}/adjudicate?watch_id=1` → `{"llm": {...}, "watch_id": 1}`
 
 手动让 AI 复核这一条（默认模式）。不带 `watch_id` 时取该商品分数最高的那条评分。
-prompt 会带上同规格竞品、价格轨迹、热度、卖家完整画像和规则分构成；
+prompt 会带上同规格竞品、价格轨迹、热度、卖家信用、该卖家近期在售/评价（有缓存或抓得到时）、
+该关注的 `ai_criteria` 和规则分构成；
 `llm_vision_enabled=1` 时还会下载最多 `llm_max_images` 张实拍图，以 OpenAI 兼容的
 `image_url`（data URL）一起发送。模型不支持图片（HTTP 400/422）时自动退回纯文字，
 响应里 `llm.vision_fallback=true` 且 `images_used=0`。
@@ -180,6 +195,8 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 - `llm_gate_alerts="1"`：AI 判定放弃（置信度 ≥0.6）的条目不推送；没复核/过期/低置信度照推
 - `llm_competitor_n`：每次复核带几条同规格竞品进 prompt（1–8，默认 6）
 - `llm_vision_enabled="1"`：是否把实拍图发给多模态模型；`llm_max_images` 控制张数（0–5，默认 3）
+- `seller_profile_pages="2"` / `seller_profile_ttl_hours="24"` / `seller_profile_budget="8"`：
+  AI 复核前补卖家在售/评价的页数、缓存时长、每轮自动复核上限。手动点复核不受预算限制。
 - `recheck_batch_limit="15"` / `recheck_daily_budget="60"`：手动复核单批与每日额度
 - `PUT /api/settings` body `{"values": {...}}`
 - `GET /api/sellers/{seller_id}`

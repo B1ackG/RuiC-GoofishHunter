@@ -1,0 +1,39 @@
+{
+  "ok": true,
+  "ret": ["SUCCESS::调用成功"],
+  "data": {
+    "nextPage": true,
+    "cardList": [
+      {
+        "cardData": {
+          "rateId": "r1",
+          "feedback": "成色相符，发货快",
+          "rate": 1,
+          "rateTagList": [{"text": "评价了卖家"}],
+          "raterUserNick": "买家甲",
+          "gmtCreate": "2026-11-01"
+        }
+      },
+      {
+        "cardData": {
+          "rateId": "r2",
+          "feedback": "描述不符",
+          "rate": -1,
+          "rateTagList": [{"text": "评价了卖家"}],
+          "raterUserNick": "买家乙",
+          "gmtCreate": "2026-10-01"
+        }
+      },
+      {
+        "cardData": {
+          "rateId": "r3",
+          "feedback": "好卖家",
+          "rate": 1,
+          "rateTagList": [{"text": "评价了买家"}],
+          "raterUserNick": "店主",
+          "gmtCreate": "2026-09-01"
+        }
+      }
+    ]
+  }
+}

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
@@ -55,6 +56,21 @@ def _fold_keyword_text(text: str) -> str:
     return (text or "").replace("＋", "+").lower()
 
 
+_INCH_RE = re.compile(r"英\s*寸|英吋|吋")
+_LABEL_RANGE_RE = re.compile(r"^\d+(?:\.\d+)?\s*[-~—至]\s*\d+(?:\.\d+)?\s*[a-z寸]*$")
+
+
+def _fold_spec(text: str) -> str:
+    """规格归一化：英寸/吋→寸，并吃掉「16 寸」「95 新」中间的空格。
+
+    闲鱼标题里 16 英寸 / 16寸 / 16 寸 混着写，不折一下会把同一台机器当成缺属性。
+    只吃「数字 + 单位」之间的空格，别把「x200 pro」连成「x200pro」。
+    """
+    folded = _INCH_RE.sub("寸", _fold_keyword_text(text))
+    folded = re.sub(r"(?<=\d)[ \t]+(?=寸|新)", "", folded)
+    return re.sub(r"[ \t]+", " ", folded).strip()
+
+
 _EXCLUDE_PREFIXES = ("不要", "别", "非")
 
 
@@ -62,10 +78,203 @@ def keyword_tokens(keyword: str) -> list[str]:
     return [token for token in re.split(r"\s+", _fold_keyword_text(keyword).strip()) if token]
 
 
+_ATTRIBUTE_SPLIT = re.compile(r"[\s,，、]+")
+
+
+def attribute_tokens(attributes: str) -> list[str]:
+    """商品属性：空格/逗号/顿号分隔；先按分隔符切开再折规格，免得把「x200 pro」连起来。"""
+    parts = [part for part in _ATTRIBUTE_SPLIT.split(_fold_keyword_text(attributes)) if part]
+    return [folded for folded in (_fold_spec(part) for part in parts) if folded]
+
+
+def search_text(product_name: str, attributes: str) -> str:
+    """闲鱼搜索词 = 商品名 + 商品属性；按 token 去重，避免「vivo vivo x200」。"""
+    parts = f"{product_name or ''} {attributes or ''}".split()
+    return " ".join(dict.fromkeys(parts))
+
+
+def _attribute_haystack(title: str, desc: str = "", labels: Optional[dict[str, str]] = None) -> str:
+    """标题 + 描述 + 标签值；平台那种「14.1-16英寸」的区间标签不算，否则 15.6 寸会假命中 16 寸。"""
+    parts = [_fold_spec(title or ""), _fold_spec(desc or "")]
+    if labels:
+        for value in labels.values():
+            text = _fold_spec(str(value or ""))
+            if text and not _LABEL_RANGE_RE.match(text):
+                parts.append(text)
+    return "\n".join(part for part in parts if part)
+
+
+# 规格型属性按数值比，而不是按字面比：写了别的值才是真不匹配
+_SIZE_TOKEN = re.compile(r"(\d{1,2}(?:\.\d+)?)寸$")
+_HZ_TOKEN = re.compile(r"(\d{2,4})hz$")
+_K_TOKEN = re.compile(r"(\d(?:\.\d+)?)k$")
+_SPEC_TOKEN = re.compile(r"(\d{1,3})\+(\d{2,4})$")
+_STORE_TOKEN = re.compile(r"(\d{2,4})(?:gb|tb|g|t)$")
+
+_SIZE_RE = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*寸")
+_HZ_RE = re.compile(r"(\d{2,4})\s*hz")
+_K_RE = re.compile(r"(\d(?:\.\d+)?)\s*k(?![a-z])")
+_LOWRES_RE = re.compile(r"1080p|1920\s*[*x×]\s*1080|1k(?![a-z])")
+_RAM_ROM_RE = re.compile(r"(\d{1,3})\s*g?\s*\+\s*(\d{2,4})\s*[gt]?(?![a-z0-9])")
+_STORE_RE = re.compile(r"(\d{2,4})\s*(?:gb|tb|g|t)(?![a-z0-9])")
+
+# 同档容差：15.6 / 16.1 的面板常按 16 寸卖，2.5K 也常被标成 2K
+SIZE_TOLERANCE = 0.6
+RESOLUTION_TOLERANCE = 0.5
+
+
+def _spec_state(haystack: str, token: str) -> Optional[str]:
+    """返回 hit / absent / conflict；不是规格型属性则返回 None。
+
+    hit = 写了对得上的值；conflict = 写了同一维度的别的值；absent = 压根没提。
+    「没写」和「写错了」必须分开：前者可能只是懒得写，后者是另一台机器。
+    """
+    match = _SIZE_TOKEN.match(token)
+    if match:
+        want = float(match.group(1))
+        found = [float(value) for value in _SIZE_RE.findall(haystack)]
+        if any(abs(value - want) <= SIZE_TOLERANCE for value in found):
+            return "hit"
+        return "conflict" if found else "absent"
+
+    match = _HZ_TOKEN.match(token)
+    if match:
+        want = int(match.group(1))
+        found = [int(value) for value in _HZ_RE.findall(haystack)]
+        if want in found:
+            return "hit"
+        return "conflict" if found else "absent"
+
+    match = _K_TOKEN.match(token)
+    if match:
+        want = float(match.group(1))
+        found = [float(value) for value in _K_RE.findall(haystack)]
+        if any(abs(value - want) <= RESOLUTION_TOLERANCE for value in found):
+            return "hit"
+        if found or _LOWRES_RE.search(haystack):
+            return "conflict"
+        return "absent"
+
+    match = _SPEC_TOKEN.match(token)
+    if match:
+        want = (int(match.group(1)), int(match.group(2)))
+        found = [(int(ram), int(rom)) for ram, rom in _RAM_ROM_RE.findall(haystack)]
+        if want in found:
+            return "hit"
+        return "conflict" if found else "absent"
+
+    match = _STORE_TOKEN.match(token)
+    if match:
+        want = int(match.group(1))
+        found = [int(value) for value in _STORE_RE.findall(haystack)]
+        if want in found:
+            return "hit"
+        return "conflict" if found else "absent"
+
+    return None
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _loose_hit(haystack: str, token: str) -> bool:
+    """兜底：用户常把属性连写（iphone15pro / 机械键盘三模Gasket）。
+
+    先试去掉空格的整串子串，再对长中文串看 2 字切片的覆盖率，
+    避免「词都对、只是没打空格」被当成缺属性。
+    """
+    if " " not in token and token in haystack.replace(" ", ""):
+        return True
+    if len(token) >= 5 and _CJK_RE.search(token):
+        grams = {token[index:index + 2] for index in range(len(token) - 1)}
+        hits = sum(1 for gram in grams if gram in haystack)
+        return hits / len(grams) >= 0.75
+    return False
+
+
+@dataclass
+class AttributeMatch:
+    """属性逐项匹配结果，顺序与用户填的属性一致。"""
+
+    states: dict[str, str] = field(default_factory=dict)   # token -> hit / absent / conflict
+
+    @property
+    def tokens(self) -> list[str]:
+        return list(self.states)
+
+    @property
+    def hit(self) -> list[str]:
+        return [token for token, state in self.states.items() if state == "hit"]
+
+    @property
+    def absent(self) -> list[str]:
+        return [token for token, state in self.states.items() if state == "absent"]
+
+    @property
+    def conflict(self) -> list[str]:
+        return [token for token, state in self.states.items() if state == "conflict"]
+
+    @property
+    def missing(self) -> list[str]:
+        return [token for token, state in self.states.items() if state != "hit"]
+
+    @property
+    def ok(self) -> bool:
+        return not self.missing
+
+    @property
+    def wrong(self) -> bool:
+        """不是这台机器：写了别的值，或者多数属性都对不上。
+
+        「少数没写」只扣几分，「多数对不上」按另一台机器处理——
+        否则一个只蹭到「vivo」的平板，靠便宜也能冲进推荐位。
+        """
+        if self.conflict:
+            return True
+        if not self.states:
+            return False
+        if not self.hit:
+            return True
+        return len(self.missing) >= 2 and len(self.missing) * 2 > len(self.tokens)
+
+
+def match_attributes(title: str, attributes: str, desc: str = "",
+                     labels: Optional[dict[str, str]] = None) -> AttributeMatch:
+    tokens = attribute_tokens(attributes)
+    if not tokens:
+        return AttributeMatch()
+    haystack = _attribute_haystack(title, desc, labels)
+    states: dict[str, str] = {}
+    for token in tokens:
+        if token in haystack:
+            states[token] = "hit"
+            continue
+        state = _spec_state(haystack, token)
+        if state in (None, "absent") and _loose_hit(haystack, token):
+            state = "hit"
+        states[token] = state or "absent"
+    return AttributeMatch(states)
+
+
+def attribute_missing(title: str, attributes: str, desc: str = "",
+                      labels: Optional[dict[str, str]] = None) -> list[str]:
+    return match_attributes(title, attributes, desc, labels).missing
+
+
+def attributes_hit(title: str, attributes: str, note: str = "",
+                   desc: str = "", labels: Optional[dict[str, str]] = None) -> bool:
+    """属性全部命中，且标题不含备注排除词。"""
+    if attribute_missing(title, attributes, desc, labels):
+        return False
+    banned = exclude_tokens(note)
+    haystack = _fold_spec(title)
+    return not any(token in haystack for token in banned)
+
+
 def exclude_tokens(note: str) -> list[str]:
     """备注里的排除词：丢掉词头「不要 / 别 / 非」，剥一次最长前缀。"""
     tokens: list[str] = []
-    for raw in re.split(r"[\s,，、]+", _fold_keyword_text(note).strip()):
+    for raw in re.split(r"[\s,，、]+", _fold_spec(note)):
         if not raw:
             continue
         token = raw
@@ -168,7 +377,30 @@ def seller_trust(seller: Optional[SellerInfo], item_count_hint: Optional[int] = 
     return max(0.0, min(1.0, score)), notes
 
 
+# 闲鱼二手手机行情：默认按「最新发布」排序，曝光红利几乎都集中在前 24 小时；
+# 3 天后首轮买家已经扫过，7 天没出手说明价格没优势，30 天以上基本是挑剩的老库存，
+# 超过 90 天按无人问津处理。新鲜度独立给 +25 ~ -100 分，最终分数仍裁到 0–100。
+FRESHNESS_MAX_BONUS = 25
+FRESHNESS_MAX_PENALTY = -100
+FRESHNESS_CURVE: list[tuple[float, int]] = [
+    (1, FRESHNESS_MAX_BONUS),  # 1 小时内：抢先议价窗口
+    (3, 22),                   # 3 小时内：曝光红利最足
+    (6, 18),                   # 6 小时内：还在最新排序前排
+    (12, 12),                  # 12 小时内：首轮曝光还没走完
+    (24, 6),                   # 1 天内：热度开始回落
+    (48, 2),                   # 2 天内：仍有少量议价空间
+    (72, 0),                   # 3 天内：新鲜度归零，中性
+    (168, -10),                # 3–7 天：首轮买家已经扫过
+    (336, -25),                # 7–14 天：热度窗口过去
+    (504, -40),                # 14–21 天：两周没出手，多半是价格没优势
+    (720, -55),                # 21–30 天：快满一个月，折价空间被磨掉
+    (1440, -70),               # 30–60 天：老库存，除非大降价
+    (2160, -85),               # 60–90 天：两个多月没卖掉
+]
+
+
 def _freshness_points(publish_at: Optional[str]) -> tuple[int, Optional[float]]:
+    """发布越久扣得越狠：前 1 小时 +25，超过 90 天直接 -100。"""
     if not publish_at:
         return 0, None
     try:
@@ -178,15 +410,11 @@ def _freshness_points(publish_at: Optional[str]) -> tuple[int, Optional[float]]:
     hours = (datetime.now() - published).total_seconds() / 3600
     if hours < 0:
         return 0, 0.0
-    if hours <= 2:
-        return 6, hours
-    if hours <= 8:
-        return 4, hours
-    if hours <= 24:
-        return 2, hours
-    if hours <= 72:
-        return 0, hours
-    return -2, hours
+    points = next(
+        (value for limit, value in FRESHNESS_CURVE if hours <= limit),
+        FRESHNESS_MAX_PENALTY,
+    )
+    return max(FRESHNESS_MAX_PENALTY, min(FRESHNESS_MAX_BONUS, points)), hours
 
 
 def score_item(
@@ -210,9 +438,18 @@ def score_item(
     breakdown: dict[str, float] = {}
     score = 50.0
 
+    # 属性匹配先算：它决定价格分能不能用（不是同一台机器，行情基准就不适用）
+    match = match_attributes(title, keyword, desc, labels)
+
     # 1) 价格偏离（权重最大）
     discount = market.discount_pct(price)
-    if discount is None or not market.ready:
+    if match.conflict:
+        breakdown["价格"] = 0
+        discount = None      # 行情是别的规格算出来的，这个折扣没有意义
+        reasons.append(
+            "商品属性写了别的值（" + "、".join(match.conflict[:3]) + "），价格不与行情比价"
+        )
+    elif discount is None or not market.ready:
         breakdown["价格"] = 0
         reasons.append(f"市场样本不足（{market.basis}），价格暂时无法比较")
     elif discount >= 0:
@@ -252,8 +489,33 @@ def score_item(
     fresh_points, age_hours = _freshness_points(publish_at)
     breakdown["新鲜度"] = fresh_points
     score += fresh_points
-    if age_hours is not None and age_hours <= 2:
-        reasons.append("刚发布不到 2 小时，还有议价空间")
+    if age_hours is not None:
+        days = max(1, int(age_hours // 24))
+        if age_hours <= 1:
+            reasons.append("刚发布不到 1 小时，抢先议价窗口还在")
+        elif age_hours <= 6:
+            reasons.append(f"发布 {age_hours:.0f} 小时内，闲鱼最新排序还在前排")
+        elif age_hours <= 24:
+            reasons.append("发布一天内，首轮曝光还没走完")
+        elif age_hours > 2160:
+            flags.append("挂了 90 天以上")
+            reasons.append(f"发布已 {days} 天，挂了 90 天以上，按无人问津处理")
+        elif age_hours > 1440:
+            flags.append("挂了 60 天以上")
+            reasons.append(f"发布已 {days} 天，两个多月没卖掉，价格大概率没跟上行情")
+        elif age_hours > 720:
+            flags.append("挂了 30 天以上")
+            reasons.append(f"发布已 {days} 天，按老库存处理，除非大降价")
+        elif age_hours > 504:
+            flags.append("挂了 21 天以上")
+            reasons.append(f"发布已 {days} 天，三周没出手，继续压价空间有限")
+        elif age_hours > 336:
+            flags.append("挂了 14 天以上")
+            reasons.append(f"发布已 {days} 天，挂太久，议价空间已被磨掉")
+        elif age_hours > 168:
+            reasons.append(f"发布已 {days} 天，热度窗口基本过去")
+        elif age_hours > 72:
+            reasons.append(f"发布已 {days} 天，新鲜度下滑")
 
     demand_points = 0
     if want_cnt is not None:
@@ -318,19 +580,43 @@ def score_item(
         breakdown["整机"] = -45
         hard = True
 
-    # 8) 标题与关键词 / 备注排除词是否对得上
-    if not title_hits_keyword(title, keyword, note):
-        flags.append("标题未命中关键词")
-        reasons.append("标题未命中关注词，或含备注里不要的词")
+    # 8) 商品属性（名称只用于搜索，不参与判定）
+    #    少数没写 -8/项（上限 -16）；写了别的值、或多数对不上 -30 ——后者是另一台机器。
+    banned_hits = [token for token in exclude_tokens(note) if token in _fold_spec(title)]
+    if banned_hits:
+        flags.append("含排除词")
+        reasons.append("标题包含备注排除词：" + "、".join(banned_hits[:3]))
         score -= 25
         breakdown["匹配"] = -25
+        hard = True          # 用户明确排除的东西，不该只是扣点分了事
+    elif match.wrong:
+        breakdown["匹配"] = -30
+        score -= 30
+        if match.conflict:
+            flags.append("规格冲突：" + "、".join(match.conflict[:3]))
+            reasons.append("商品属性写了别的值：" + "、".join(match.conflict[:4]))
+        if match.absent:
+            flags.append("属性未写：" + "、".join(match.absent[:3]))
+            reasons.append(
+                "商品属性多数没提：" + "、".join(match.absent[:4]) + "，按不是同一台机器处理"
+            )
+    elif match.absent:
+        penalty = -min(16, 8 * len(match.absent))
+        breakdown["匹配"] = penalty
+        score += penalty
+        flags.append("属性未写：" + "、".join(match.absent[:3]))
+        reasons.append("商品属性没提：" + "、".join(match.absent[:4]))
 
+    # 裁到 0–100：新鲜度最多扣 100 分，单条商品也不会出现负分
     final = int(max(0, min(100, round(score))))
     # 成色是硬约束：7 成新的机器再便宜也不该排在「强烈推荐」
     if grade <= 0.35:
         final = min(final, 60)
     elif grade <= 0.5:
         final = min(final, 74)
+    # 对不上的机器（写了别的值 / 多数属性不符）不进推荐位
+    if match.wrong:
+        final = min(final, 45)
 
     if hard:
         final = min(final, 35)

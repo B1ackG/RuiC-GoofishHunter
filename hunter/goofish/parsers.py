@@ -371,3 +371,263 @@ def spec_from_text(*texts: str) -> str:
         if match:
             return f"{int(match.group(1))}G"
     return ""
+
+
+def parse_seller_items(payload: Optional[dict]) -> tuple[list[dict], bool]:
+    """卖家主页在售/已售列表。返回 (商品, 是否还有下一页)。"""
+    if not payload:
+        return [], False
+    cards = dig(payload, "data", "cardList", default=[]) or []
+    has_next = bool(dig(payload, "data", "nextPage", default=False))
+    items: list[dict] = []
+    for card in cards:
+        data = card.get("cardData") or card
+        if not isinstance(data, dict):
+            continue
+        status_code = data.get("itemStatus")
+        if status_code == 0:
+            status = "在售"
+        elif status_code == 1:
+            status = "已售"
+        else:
+            status = f"未知({status_code})"
+        price_info = data.get("priceInfo") or {}
+        pic_info = data.get("picInfo") or {}
+        item_id = str(data.get("id") or "")
+        title = str(data.get("title") or "").strip()
+        if not item_id and not title:
+            continue
+        items.append({
+            "item_id": item_id,
+            "title": title,
+            "price": as_float(price_info.get("price") if isinstance(price_info, dict) else None),
+            "pic": str(pic_info.get("picUrl") or "") if isinstance(pic_info, dict) else "",
+            "status": status,
+        })
+    return items, has_next
+
+
+def parse_seller_ratings(payload: Optional[dict]) -> tuple[list[dict], bool]:
+    """卖家主页评价列表。返回 (评价, 是否还有下一页)。"""
+    if not payload:
+        return [], False
+    cards = dig(payload, "data", "cardList", default=[]) or []
+    has_next = bool(dig(payload, "data", "nextPage", default=False))
+    ratings: list[dict] = []
+    for card in cards:
+        data = card.get("cardData") or card
+        if not isinstance(data, dict):
+            continue
+        rate_value = data.get("rate")
+        if rate_value == 1:
+            rate_text = "好评"
+        elif rate_value == 0:
+            rate_text = "中评"
+        elif rate_value == -1:
+            rate_text = "差评"
+        else:
+            rate_text = "未知"
+        tags = data.get("rateTagList") or []
+        role = ""
+        if tags and isinstance(tags[0], dict):
+            role = str(tags[0].get("text") or "")
+        ratings.append({
+            "rate_id": str(data.get("rateId") or ""),
+            "feedback": str(data.get("feedback") or "").strip(),
+            "rate": rate_value,
+            "rate_text": rate_text,
+            "role": role,
+            "nick": str(data.get("raterUserNick") or ""),
+            "created_at": str(data.get("gmtCreate") or ""),
+        })
+    return ratings, has_next
+
+
+def seller_reputation(ratings: list[dict]) -> dict:
+    """从评价样本里拆出卖家/买家好评数。样本不够时字段为空字符串。"""
+    seller_total = seller_pos = buyer_total = buyer_pos = 0
+    for row in ratings:
+        role = str(row.get("role") or "")
+        good = row.get("rate") == 1 or row.get("rate_text") == "好评"
+        if "卖家" in role:
+            seller_total += 1
+            if good:
+                seller_pos += 1
+        elif "买家" in role:
+            buyer_total += 1
+            if good:
+                buyer_pos += 1
+    seller_rate = f"{seller_pos}/{seller_total}" if seller_total else ""
+    buyer_rate = f"{buyer_pos}/{buyer_total}" if buyer_total else ""
+    return {
+        "seller_rate": seller_rate,
+        "buyer_rate": buyer_rate,
+        "seller_rate_pct": f"{seller_pos / seller_total * 100:.0f}%" if seller_total else "",
+        "buyer_rate_pct": f"{buyer_pos / buyer_total * 100:.0f}%" if buyer_total else "",
+    }
+
+
+def seller_story(listings: list[dict], ratings: list[dict], stats: Optional[dict] = None) -> str:
+    """压成几行给 AI 看的卖家故事，不是完整主页。"""
+    stats = stats or seller_reputation(ratings)
+    lines: list[str] = []
+    on_sale = [row for row in listings if row.get("status") == "在售"]
+    sold = [row for row in listings if row.get("status") == "已售"]
+    if listings:
+        lines.append(f"抽样在售 {len(on_sale)} / 已售 {len(sold)}")
+        bits = []
+        for row in listings[:8]:
+            title = (row.get("title") or "")[:24]
+            price = row.get("price")
+            price_s = f" ¥{price:.0f}" if isinstance(price, (int, float)) else ""
+            status = row.get("status") or ""
+            bits.append(f"{title}{price_s}（{status}）" if title else status)
+        if bits:
+            lines.append("近期商品：" + "；".join(bits))
+    if stats.get("seller_rate"):
+        pct = f"（{stats['seller_rate_pct']}）" if stats.get("seller_rate_pct") else ""
+        lines.append(f"作为卖家好评 {stats['seller_rate']}{pct}")
+    if stats.get("buyer_rate"):
+        pct = f"（{stats['buyer_rate_pct']}）" if stats.get("buyer_rate_pct") else ""
+        lines.append(f"作为买家好评 {stats['buyer_rate']}{pct}")
+    comments = []
+    for row in ratings[:5]:
+        feedback = (row.get("feedback") or "").strip()
+        if not feedback:
+            continue
+        role = row.get("role") or ""
+        rate_text = row.get("rate_text") or ""
+        comments.append(f"{role}{rate_text}：{feedback[:40]}")
+    if comments:
+        lines.append("近期评价：" + "；".join(comments))
+    return "\n".join(lines)
+
+
+def parse_seller_items(payload: Optional[dict]) -> tuple[list[dict], bool]:
+    """卖家主页在售/已售列表。返回 (商品, 是否还有下一页)。"""
+    if not payload:
+        return [], False
+    cards = dig(payload, "data", "cardList", default=[]) or []
+    has_next = bool(dig(payload, "data", "nextPage", default=False))
+    items: list[dict] = []
+    for card in cards:
+        data = card.get("cardData") or card
+        if not isinstance(data, dict):
+            continue
+        status_code = data.get("itemStatus")
+        if status_code == 0:
+            status = "在售"
+        elif status_code == 1:
+            status = "已售"
+        else:
+            status = f"未知({status_code})"
+        price_info = data.get("priceInfo") or {}
+        pic_info = data.get("picInfo") or {}
+        item_id = str(data.get("id") or "")
+        title = str(data.get("title") or "").strip()
+        if not item_id and not title:
+            continue
+        items.append({
+            "item_id": item_id,
+            "title": title,
+            "price": as_float(price_info.get("price") if isinstance(price_info, dict) else None),
+            "pic": str(pic_info.get("picUrl") or "") if isinstance(pic_info, dict) else "",
+            "status": status,
+        })
+    return items, has_next
+
+
+def parse_seller_ratings(payload: Optional[dict]) -> tuple[list[dict], bool]:
+    """卖家主页评价列表。返回 (评价, 是否还有下一页)。"""
+    if not payload:
+        return [], False
+    cards = dig(payload, "data", "cardList", default=[]) or []
+    has_next = bool(dig(payload, "data", "nextPage", default=False))
+    ratings: list[dict] = []
+    for card in cards:
+        data = card.get("cardData") or card
+        if not isinstance(data, dict):
+            continue
+        rate_value = data.get("rate")
+        if rate_value == 1:
+            rate_text = "好评"
+        elif rate_value == 0:
+            rate_text = "中评"
+        elif rate_value == -1:
+            rate_text = "差评"
+        else:
+            rate_text = "未知"
+        tags = data.get("rateTagList") or []
+        role = ""
+        if tags and isinstance(tags[0], dict):
+            role = str(tags[0].get("text") or "")
+        ratings.append({
+            "rate_id": str(data.get("rateId") or ""),
+            "feedback": str(data.get("feedback") or "").strip(),
+            "rate": rate_value,
+            "rate_text": rate_text,
+            "role": role,
+            "nick": str(data.get("raterUserNick") or ""),
+            "created_at": str(data.get("gmtCreate") or ""),
+        })
+    return ratings, has_next
+
+
+def seller_reputation(ratings: list[dict]) -> dict:
+    """从评价样本里拆出卖家/买家好评数。样本不够时字段为空字符串。"""
+    seller_total = seller_pos = buyer_total = buyer_pos = 0
+    for row in ratings:
+        role = str(row.get("role") or "")
+        good = row.get("rate") == 1 or row.get("rate_text") == "好评"
+        if "卖家" in role:
+            seller_total += 1
+            if good:
+                seller_pos += 1
+        elif "买家" in role:
+            buyer_total += 1
+            if good:
+                buyer_pos += 1
+    seller_rate = f"{seller_pos}/{seller_total}" if seller_total else ""
+    buyer_rate = f"{buyer_pos}/{buyer_total}" if buyer_total else ""
+    return {
+        "seller_rate": seller_rate,
+        "buyer_rate": buyer_rate,
+        "seller_rate_pct": f"{seller_pos / seller_total * 100:.0f}%" if seller_total else "",
+        "buyer_rate_pct": f"{buyer_pos / buyer_total * 100:.0f}%" if buyer_total else "",
+    }
+
+
+def seller_story(listings: list[dict], ratings: list[dict], stats: Optional[dict] = None) -> str:
+    """压成几行给 AI 看的卖家故事，不是完整主页。"""
+    stats = stats or seller_reputation(ratings)
+    lines: list[str] = []
+    on_sale = [row for row in listings if row.get("status") == "在售"]
+    sold = [row for row in listings if row.get("status") == "已售"]
+    if listings:
+        lines.append(f"抽样在售 {len(on_sale)} / 已售 {len(sold)}")
+        bits = []
+        for row in listings[:8]:
+            title = (row.get("title") or "")[:24]
+            price = row.get("price")
+            price_s = f" ¥{price:.0f}" if isinstance(price, (int, float)) else ""
+            status = row.get("status") or ""
+            bits.append(f"{title}{price_s}（{status}）" if title else status)
+        if bits:
+            lines.append("近期商品：" + "；".join(bits))
+    if stats.get("seller_rate"):
+        pct = f"（{stats['seller_rate_pct']}）" if stats.get("seller_rate_pct") else ""
+        lines.append(f"作为卖家好评 {stats['seller_rate']}{pct}")
+    if stats.get("buyer_rate"):
+        pct = f"（{stats['buyer_rate_pct']}）" if stats.get("buyer_rate_pct") else ""
+        lines.append(f"作为买家好评 {stats['buyer_rate']}{pct}")
+    comments = []
+    for row in ratings[:5]:
+        feedback = (row.get("feedback") or "").strip()
+        if not feedback:
+            continue
+        role = row.get("role") or ""
+        rate_text = row.get("rate_text") or ""
+        comments.append(f"{role}{rate_text}：{feedback[:40]}")
+    if comments:
+        lines.append("近期评价：" + "；".join(comments))
+    return "\n".join(lines)

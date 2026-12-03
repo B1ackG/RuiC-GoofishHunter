@@ -33,6 +33,7 @@ class Watch:
     use_llm: bool = True
     notify: bool = True
     note: str = ""
+    ai_criteria: str = ""           # 只给过线后的 AI 复核看，不参与规则打分
     created_at: str = field(default_factory=now_iso)
     last_run_at: Optional[str] = None
     next_run_at: Optional[str] = None
@@ -58,6 +59,7 @@ class Watch:
             use_llm=bool(data.get("use_llm")),
             notify=bool(data.get("notify")),
             note=data.get("note") or "",
+            ai_criteria=data.get("ai_criteria") or "",
             created_at=data.get("created_at") or now_iso(),
             last_run_at=data.get("last_run_at"),
             next_run_at=data.get("next_run_at"),
@@ -101,6 +103,11 @@ class SellerInfo:
     good_ratio: Optional[float] = None
     rate_total: Optional[int] = None
     tags: list[str] = field(default_factory=list)
+    listings: list[dict] = field(default_factory=list)
+    ratings: list[dict] = field(default_factory=list)
+    seller_rate: str = ""
+    buyer_rate: str = ""
+    profile_summary: str = ""
     raw: dict = field(default_factory=dict)
 
 

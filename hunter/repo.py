@@ -15,7 +15,7 @@ from hunter.models import (
     Watch,
     now_iso,
 )
-from hunter.scoring.rules import title_hits_keyword
+from hunter.scoring.rules import attributes_hit
 
 
 # --------------------------------------------------------------------------- 设置
@@ -205,14 +205,14 @@ def watch_create(watch: Watch) -> Watch:
         cursor = conn.execute(
             """INSERT INTO watches(name, keyword, account_id, sort, pages, page_size,
                 personal_only, free_shipping, min_price, max_price, min_score, interval_sec,
-                enabled, use_llm, notify, note, created_at, next_run_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                enabled, use_llm, notify, note, ai_criteria, created_at, next_run_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 watch.name, watch.keyword, watch.account_id, watch.sort, watch.pages,
                 watch.page_size, int(watch.personal_only), int(watch.free_shipping),
                 watch.min_price, watch.max_price, watch.min_score, watch.interval_sec,
                 int(watch.enabled), int(watch.use_llm), int(watch.notify), watch.note,
-                watch.created_at, now_iso(),
+                watch.ai_criteria, watch.created_at, now_iso(),
             ),
         )
         watch.id = cursor.lastrowid
@@ -233,7 +233,7 @@ def watch_get(watch_id: int) -> Optional[Watch]:
 WATCH_UPDATABLE = {
     "name", "keyword", "account_id", "sort", "pages", "page_size", "personal_only",
     "free_shipping", "min_price", "max_price", "min_score", "interval_sec", "enabled",
-    "use_llm", "notify", "note",
+    "use_llm", "notify", "note", "ai_criteria",
 }
 
 
@@ -246,12 +246,204 @@ def watch_update(watch_id: int, fields: dict[str, Any]) -> None:
             payload[key] = int(bool(payload[key]))
     columns = ", ".join(f"{key} = ?" for key in payload)
     with db() as conn:
+        stale_llm = False
+        if "ai_criteria" in payload:
+            old = conn.execute(
+                "SELECT ai_criteria FROM watches WHERE id = ?", (watch_id,)
+            ).fetchone()
+            previous = (old["ai_criteria"] if old else "") or ""
+            stale_llm = (payload["ai_criteria"] or "") != previous
         conn.execute(f"UPDATE watches SET {columns} WHERE id = ?", (*payload.values(), watch_id))
+        if stale_llm:
+            conn.execute(
+                "UPDATE scores SET llm_stale = 1 "
+                "WHERE watch_id = ? AND llm_verdict IS NOT NULL AND COALESCE(llm_stale, 0) = 0",
+                (watch_id,),
+            )
 
 
 def watch_delete(watch_id: int) -> None:
     with db() as conn:
         conn.execute("DELETE FROM watches WHERE id = ?", (watch_id,))
+
+
+_WATCH_ITEM_TABLES = ("scores", "snapshots", "alerts", "ai_followups")
+
+
+def _chunks(values: list[str], size: int = 400) -> Iterable[list[str]]:
+    for index in range(0, len(values), size):
+        yield values[index:index + size]
+
+
+def _watch_item_ids(conn: Any, watch_id: int) -> set[str]:
+    """该关注下出现过的所有商品：评分、快照、告警、AI 对话任一路径都算。"""
+    ids: set[str] = set()
+    for table in _WATCH_ITEM_TABLES:
+        ids.update(
+            row[0] for row in conn.execute(
+                f"SELECT DISTINCT item_id FROM {table} WHERE watch_id = ?", (watch_id,)
+            )
+        )
+    return ids
+
+
+def _existing_item_ids(conn: Any, item_ids: Iterable[str]) -> set[str]:
+    ids = list(item_ids)
+    if not ids:
+        return set()
+    found: set[str] = set()
+    for chunk in _chunks(ids):
+        placeholders = ",".join("?" * len(chunk))
+        found.update(
+            row[0] for row in conn.execute(
+                f"SELECT item_id FROM items WHERE item_id IN ({placeholders})", chunk
+            )
+        )
+    return found
+
+
+def _referenced_item_ids(conn: Any, item_ids: Iterable[str],
+                         *, exclude_watch_id: Optional[int] = None) -> set[str]:
+    """这些商品仍在哪些关注里被引用；exclude_watch_id 用于「删之前」估算独占数量。"""
+    ids = list(item_ids)
+    if not ids:
+        return set()
+    refs: set[str] = set()
+    for table in _WATCH_ITEM_TABLES:
+        for chunk in _chunks(ids):
+            placeholders = ",".join("?" * len(chunk))
+            sql = f"SELECT DISTINCT item_id FROM {table} WHERE item_id IN ({placeholders})"
+            params: list[Any] = list(chunk)
+            if exclude_watch_id is not None:
+                sql += " AND (watch_id IS NULL OR watch_id != ?)"
+                params.append(exclude_watch_id)
+            refs.update(row[0] for row in conn.execute(sql, params))
+    return refs
+
+
+def watch_items_summary(watch_id: int) -> dict[str, int]:
+    """清空前的预览：一共有多少条，其中多少条只属于这个关注。"""
+    with db() as conn:
+        ids = _watch_item_ids(conn, watch_id)
+        existing = _existing_item_ids(conn, ids)
+        shared_refs = _referenced_item_ids(conn, existing, exclude_watch_id=watch_id)
+    exclusive = len(existing - shared_refs)
+    return {
+        "items": len(existing),
+        "exclusive": exclusive,
+        "shared": len(existing) - exclusive,
+    }
+
+
+def watch_items_delete(watch_id: int) -> dict[str, int]:
+    """清空一个关注下保存的商品。
+
+    只删这个关注的评分/快照/告警/对话；商品如果还出现在别的关注里就保留，
+    只有已经没有任何关注引用的商品才真正从 items 删除（连带聊天记录）。
+    """
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ids = _watch_item_ids(conn, watch_id)
+            existing = _existing_item_ids(conn, ids)
+            links = 0
+            for table in _WATCH_ITEM_TABLES:
+                cursor = conn.execute(f"DELETE FROM {table} WHERE watch_id = ?", (watch_id,))
+                links += int(cursor.rowcount)
+
+            still_referenced = _referenced_item_ids(conn, existing)
+            orphans = sorted(existing - still_referenced)
+            for chunk in _chunks(orphans):
+                placeholders = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM messages WHERE item_id IN ({placeholders})", chunk
+                )
+                conn.execute(
+                    f"DELETE FROM items WHERE item_id IN ({placeholders})", chunk
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return {
+        "deleted_items": len(orphans),
+        "deleted_links": links,
+        "kept_shared": len(existing) - len(orphans),
+    }
+
+
+def watch_items_prune_unmatched(watch_id: int, attributes: str) -> dict[str, int]:
+    """改商品属性后，把不再命中新属性的旧商品从本关注移除。
+
+    只删本关注的 scores / snapshots / alerts / ai_followups；
+    独占旧商品连同 items / messages 删除，仍被其他关注引用的商品只解除本关注关联。
+    """
+    empty = {"removed": 0, "removed_links": 0, "deleted_items": 0, "kept_shared": 0}
+    if not (attributes or "").strip():
+        return empty
+
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ids = _watch_item_ids(conn, watch_id)
+            rows: list[Any] = []
+            for chunk in _chunks(sorted(ids)):
+                placeholders = ",".join("?" * len(chunk))
+                rows.extend(conn.execute(
+                    f"SELECT item_id, title, desc, labels_json FROM items "
+                    f"WHERE item_id IN ({placeholders})",
+                    chunk,
+                ).fetchall())
+            stale: list[str] = []
+            for row in rows:
+                try:
+                    labels = json.loads(row["labels_json"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    labels = {}
+                if not isinstance(labels, dict):
+                    labels = {}
+                if not attributes_hit(
+                    row["title"] or "", attributes, note="",
+                    desc=row["desc"] or "", labels=labels,
+                ):
+                    stale.append(row["item_id"])
+
+            if not stale:
+                conn.execute("COMMIT")
+                return empty
+
+            shared = _referenced_item_ids(conn, stale, exclude_watch_id=watch_id)
+            removed_links = 0
+            for table in _WATCH_ITEM_TABLES:
+                for chunk in _chunks(stale):
+                    placeholders = ",".join("?" * len(chunk))
+                    cursor = conn.execute(
+                        f"DELETE FROM {table} WHERE watch_id = ? "
+                        f"AND item_id IN ({placeholders})",
+                        (watch_id, *chunk),
+                    )
+                    removed_links += int(cursor.rowcount)
+
+            # 独占旧商品连同聊天记录一起删；仍被其他关注引用的只解除本关注关联。
+            orphans = sorted(set(stale) - shared)
+            for chunk in _chunks(orphans):
+                placeholders = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM messages WHERE item_id IN ({placeholders})", chunk
+                )
+                conn.execute(
+                    f"DELETE FROM items WHERE item_id IN ({placeholders})", chunk
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return {
+        "removed": len(stale),
+        "removed_links": removed_links,
+        "deleted_items": len(orphans),
+        "kept_shared": len(stale) - len(orphans),
+    }
 
 
 def watch_touch_run(watch_id: int) -> None:
@@ -833,17 +1025,18 @@ def market_prices(watch_id: int, days: int = 30) -> list[tuple[float, str]]:
     """近 N 天该关注下见过的每个商品的最新价 + 规格指纹。
 
     已售/下架的商品不进基准：它们的成交价会把在售行情整体拉低。
-    标题未命中该关注关键词、或命中备注排除词的也不进：配件/跑偏结果会把中位价拉低。
+    商品属性没全中、或命中备注排除词的也不进：配件/跑偏结果会把中位价拉低。
     """
     since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
     with db() as conn:
         watch_row = conn.execute(
             "SELECT keyword, note FROM watches WHERE id = ?", (watch_id,)
         ).fetchone()
-        keyword = (watch_row["keyword"] if watch_row else "") or ""
+        attributes = (watch_row["keyword"] if watch_row else "") or ""
         note = (watch_row["note"] if watch_row else "") or ""
         rows = conn.execute(
-            """SELECT i.price AS price, i.spec_key AS spec_key, i.title AS title
+            """SELECT i.price AS price, i.spec_key AS spec_key, i.title AS title,
+                      i.desc AS desc, i.labels_json AS labels_json
                FROM items i
                WHERE i.price IS NOT NULL AND i.sold_at IS NULL AND i.item_id IN (
                    SELECT item_id FROM snapshots WHERE watch_id = ? AND seen_at >= ?
@@ -851,11 +1044,16 @@ def market_prices(watch_id: int, days: int = 30) -> list[tuple[float, str]]:
                GROUP BY i.item_id""",
             (watch_id, since),
         ).fetchall()
-    return [
-        (float(row["price"]), row["spec_key"] or "")
-        for row in rows
-        if title_hits_keyword(row["title"] or "", keyword, note)
-    ]
+    out: list[tuple[float, str]] = []
+    for row in rows:
+        try:
+            labels = json.loads(row["labels_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            labels = {}
+        if attributes_hit(row["title"] or "", attributes, note,
+                          desc=row["desc"] or "", labels=labels):
+            out.append((float(row["price"]), row["spec_key"] or ""))
+    return out
 
 
 def _spread(rows: list[Any], limit: int) -> list[Any]:
@@ -1097,11 +1295,25 @@ def seller_upsert(seller: SellerInfo) -> None:
             (seller.seller_id,),
         ).fetchone()
         material = old is not None and _seller_material_change(old, seller)
+        profile_json = None
+        profile_at = None
+        if seller.listings or seller.ratings or seller.profile_summary:
+            profile_json = json.dumps(
+                {
+                    "listings": seller.listings,
+                    "ratings": seller.ratings,
+                    "summary": seller.profile_summary,
+                    "seller_rate": seller.seller_rate,
+                    "buyer_rate": seller.buyer_rate,
+                },
+                ensure_ascii=False,
+            )
+            profile_at = now_iso()
         conn.execute(
             """INSERT INTO sellers(seller_id, nick, city, reg_days, item_count, sold_count,
                 credit_level, credit_text, zhima, real_name, reply_ratio, good_ratio, rate_total,
-                tags_json, raw_json, fetched_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                tags_json, raw_json, profile_json, profile_at, fetched_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(seller_id) DO UPDATE SET
                  nick=excluded.nick, city=excluded.city, reg_days=excluded.reg_days,
                  item_count=excluded.item_count, sold_count=excluded.sold_count,
@@ -1109,13 +1321,17 @@ def seller_upsert(seller: SellerInfo) -> None:
                  zhima=excluded.zhima, real_name=excluded.real_name,
                  reply_ratio=excluded.reply_ratio, good_ratio=excluded.good_ratio,
                  rate_total=excluded.rate_total, tags_json=excluded.tags_json,
-                 raw_json=excluded.raw_json, fetched_at=excluded.fetched_at""",
+                 raw_json=excluded.raw_json,
+                 profile_json=COALESCE(excluded.profile_json, sellers.profile_json),
+                 profile_at=COALESCE(excluded.profile_at, sellers.profile_at),
+                 fetched_at=excluded.fetched_at""",
             (
                 seller.seller_id, seller.nick, seller.city, seller.reg_days, seller.item_count,
                 seller.sold_count, seller.credit_level, seller.credit_text, int(seller.zhima),
                 int(seller.real_name), seller.reply_ratio, seller.good_ratio, seller.rate_total,
                 json.dumps(seller.tags, ensure_ascii=False),
-                json.dumps(seller.raw, ensure_ascii=False), now_iso(),
+                json.dumps(seller.raw, ensure_ascii=False),
+                profile_json, profile_at, now_iso(),
             ),
         )
         if material:
@@ -1137,6 +1353,10 @@ def seller_get(seller_id: str) -> Optional[dict]:
         data["tags"] = json.loads(data.get("tags_json") or "[]")
     except json.JSONDecodeError:
         data["tags"] = []
+    try:
+        data["profile"] = json.loads(data.get("profile_json") or "{}") or {}
+    except json.JSONDecodeError:
+        data["profile"] = {}
     return data
 
 

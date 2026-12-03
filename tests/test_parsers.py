@@ -37,6 +37,23 @@ def test_parse_detail_labels_and_spec(fixtures_dir):
     assert detail.seller.reply_ratio is not None
 
 
+def test_parse_seller_items_and_ratings(fixtures_dir):
+    items, more = parsers.parse_seller_items(_load(fixtures_dir, "seller_items.json"))
+    assert more is False
+    assert [row["status"] for row in items] == ["在售", "已售"]
+    assert items[0]["title"].startswith("vivo") and items[0]["price"] == 2200
+
+    ratings, more = parsers.parse_seller_ratings(_load(fixtures_dir, "seller_ratings.json"))
+    assert more is True
+    stats = parsers.seller_reputation(ratings)
+    assert stats["seller_rate"] == "1/2"
+    assert stats["buyer_rate"] == "1/1"
+    story = parsers.seller_story(items, ratings, stats)
+    assert "抽样在售 1 / 已售 1" in story
+    assert "作为卖家好评 1/2" in story
+    assert "成色相符" in story
+
+
 def test_parse_seller_head(fixtures_dir):
     payload = _load(fixtures_dir, "seller_head.json")
     seller = parsers.parse_seller_head(payload)

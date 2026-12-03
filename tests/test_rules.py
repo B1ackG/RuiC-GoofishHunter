@@ -1,7 +1,10 @@
 """打分规则测试：好货要高分、硬伤要劝退、贵货不能装便宜。"""
+from datetime import datetime, timedelta
+
 from hunter.models import MarketStats, SellerInfo
 from hunter.scoring.rules import (
-    condition_grade, exclude_tokens, score_item, seller_trust, title_hits_keyword,
+    condition_grade, exclude_tokens, match_attributes, score_item, search_text,
+    seller_trust, title_hits_keyword,
 )
 
 
@@ -118,6 +121,65 @@ def test_condition_grade_unknown_is_neutral():
     assert name == "未标注成色"
 
 
+def _published(hours: float) -> str:
+    return (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
+def test_freshness_curve_bonus_to_hard_penalty():
+    cases = [
+        (0.5, 25), (2, 22), (5, 18), (10, 12), (20, 6), (40, 2), (60, 0),
+        (120, -10), (240, -25), (400, -40), (600, -55), (1000, -70),
+    ]
+    results = []
+    for hours, expected in cases:
+        result = score_item(
+            title="vivo X200 Pro 16+512", price=2400, market=_market(),
+            labels={"成色": "几乎全新"}, seller=_seller(),
+            keyword="16+512", publish_at=_published(hours),
+        )
+        assert result.breakdown["新鲜度"] == expected
+        results.append(result)
+
+    assert results[-1].score <= results[0].score - 30
+    assert results[-1].score == 0  # 最多扣到 0，不出现负分
+    assert "老库存" in " ".join(results[-1].reasons)
+    assert "挂了 30 天以上" in results[-1].flags
+
+    extreme = score_item(
+        title="vivo X200 Pro 16+512", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(),
+        keyword="16+512", publish_at=_published(24 * 100),
+    )
+    assert extreme.breakdown["新鲜度"] == -100
+    assert extreme.score == 0
+    assert "挂了 90 天以上" in extreme.flags
+
+    mid = score_item(
+        title="vivo X200 Pro 16+512", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(),
+        keyword="16+512", publish_at=_published(24 * 10),
+    )
+    assert "热度窗口基本过去" in " ".join(mid.reasons)
+
+
+def test_fresh_bonus_does_not_push_score_above_100():
+    result = score_item(
+        title="vivo X200 Pro 16+512 几乎全新",
+        price=2100,
+        market=_market(),
+        labels={"成色": "几乎全新", "拆修和功能": "无任何维修", "版本": "大陆国行"},
+        desc="全套箱说全，电池健康 98%，无拆修",
+        seller=_seller(),
+        publish_at=_published(0.5),
+        want_cnt=2,
+        transport_fee=0,
+        keyword="vivo x200 pro",
+        spec="16+512",
+    )
+    assert result.breakdown["新鲜度"] == 25
+    assert result.score == 100
+
+
 def test_title_mismatch_penalized():
     matched = score_item(
         title="vivo X200 Pro 12+256", price=2400, market=_market(),
@@ -128,9 +190,110 @@ def test_title_mismatch_penalized():
         labels={"成色": "几乎全新"}, seller=_seller(), keyword="vivo x200 pro",
     )
     assert mismatched.score < matched.score
-    assert mismatched.score <= matched.score - 25
-    assert "标题未命中关键词" in mismatched.flags
-    assert mismatched.breakdown["匹配"] == -25
+    assert mismatched.score <= matched.score - 30
+    assert "属性未写" in " ".join(mismatched.flags)
+    assert mismatched.breakdown["匹配"] == -30
+
+    # 「没写」不等于「写错了」：价格信号保留，但整体仍封顶，进不了推荐位
+    cheap_wrong = score_item(
+        title="小米 15 Ultra 12+256", price=1800, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="vivo x200 pro",
+    )
+    assert cheap_wrong.breakdown["价格"] > 0
+    assert cheap_wrong.score <= 45
+
+
+def test_attribute_penalty_separates_absent_from_wrong():
+    # 4 个属性里缺 1 个：只是没写，轻扣 -8
+    four = score_item(
+        title="vivo X200 Pro 16+512", desc="国行，无拆修，个人自用",
+        price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(),
+        keyword="16+512 国行 无拆修 2K",
+    )
+    assert four.breakdown["匹配"] == -8
+    assert "属性未写：2k" in four.flags
+
+    # 只给了这一个属性、还完全没写：没有任何命中，按另一台机器处理
+    one = score_item(
+        title="vivo X200 Pro 16+512", desc="国行，无拆修，个人自用",
+        price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="2K",
+    )
+    assert one.breakdown["匹配"] == -30
+    assert one.score <= 45
+
+    # 标签值也算命中
+    labels_hit = score_item(
+        title="vivo X200 Pro", desc="", price=2400, market=_market(),
+        labels={"成色": "几乎全新", "版本": "大陆国行"}, seller=_seller(),
+        keyword="大陆国行",
+    )
+    assert "匹配" not in labels_hit.breakdown
+
+    # 没填属性：不扣分、不打标
+    empty = score_item(
+        title="vivo X200 Pro", desc="", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="",
+    )
+    assert "匹配" not in empty.breakdown
+
+
+def test_attribute_wording_variants_count_as_hit():
+    # 英寸 / 空格 / 同档尺寸 / 2.5K 都是同一台机器，不该扣分
+    variants = [
+        ("闪蛇 16 英寸 144Hz 2K 便携屏", "144hz 2k 16寸"),
+        ("ARZOPA 16.1英寸144Hz便携显示器 2K", "144hz 2k 16寸"),
+        ("16寸2.5K 144Hz高刷便携屏", "144hz 2k 16寸"),
+        ("vivo X200 Pro 16G+512G 国行", "16+512 国行"),
+        ("iPhone 15 Pro 256G 国行", "iphone15pro"),
+        ("机械键盘 三模 gasket 客制化", "机械键盘三模Gasket"),
+    ]
+    for title, keyword in variants:
+        result = score_item(
+            title=title, price=2400, market=_market(),
+            labels={"成色": "几乎全新"}, seller=_seller(), keyword=keyword,
+        )
+        assert "匹配" not in result.breakdown, (title, result.breakdown)
+
+
+def test_spec_conflict_is_hard_and_kills_price_bonus():
+    # 1K/60Hz 不是 2K/144Hz：价格不能拿去和 2K 的行情比，也不该进推荐位
+    result = score_item(
+        title="16寸1K 60hz便携屏，京东方BOE", price=240.0,
+        market=_market(median=398.0, count=24),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="144hz 2k 16寸",
+    )
+    assert result.breakdown["价格"] == 0
+    assert result.breakdown["匹配"] == -30
+    assert "规格冲突" in " ".join(result.flags)
+    assert result.score <= 45
+    assert result.verdict == "放弃"
+    assert result.discount_pct is None
+    assert "不与行情比价" in " ".join(result.reasons)
+
+
+def test_label_range_does_not_fake_match():
+    # 平台标签「14.1-16英寸」是区间桶，不能让「没写尺寸」的机器算命中 16 寸
+    match = match_attributes(
+        "便携显示器 2K 144Hz", "16寸", labels={"屏幕尺寸": "14.1-16英寸"},
+    )
+    assert match.states["16寸"] == "absent"
+    assert not match.ok
+
+    result = score_item(
+        title="便携显示器 2K 144Hz 14寸", price=2400, market=_market(),
+        labels={"成色": "几乎全新", "屏幕尺寸": "14.1-16英寸"},
+        seller=_seller(), keyword="144hz 2k 16寸",
+    )
+    assert result.breakdown["匹配"] < 0
+    assert "规格冲突" in " ".join(result.flags)
+
+
+def test_search_text_combines_name_and_attributes():
+    assert search_text("vivo X200 Pro", "16+512 国行") == "vivo X200 Pro 16+512 国行"
+    assert search_text("vivo vivo", "vivo 16+512") == "vivo 16+512"
+    assert search_text("", "16+512") == "16+512"
 
 
 def test_title_hits_keyword_requires_every_token():
@@ -165,5 +328,19 @@ def test_title_hits_keyword_respects_note_exclusions():
         labels={"成色": "几乎全新"}, seller=_seller(),
         keyword="vivo x200 pro", note="不要套装",
     )
-    assert "标题未命中关键词" in banned.flags
+    assert "含排除词" in banned.flags
     assert banned.breakdown["匹配"] == -25
+
+
+def test_exclude_word_is_hard_not_just_points():
+    # 便宜 + 成色好也压不住「用户明确说不要」：命中排除词直接不进推荐位
+    result = score_item(
+        title="vivo X200 Pro 官换机 全新", price=1800.0,
+        market=_market(median=2600.0, count=12),
+        labels={"成色": "全新", "拆修和功能": "无任何维修", "版本": "大陆国行"},
+        desc="全套箱说全", seller=_seller(), keyword="vivo x200 pro", note="不要官换",
+    )
+    assert result.breakdown["匹配"] == -25
+    assert "含排除词" in result.flags
+    assert result.score <= 35
+    assert result.verdict == "放弃"

@@ -2,6 +2,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import {
   createWatch,
+  generateWatchCriteria,
   patchWatch,
   previewWatch,
   type PreviewItem,
@@ -37,11 +38,14 @@ const form = reactive({
   use_llm: true,
   notify: true,
   note: '',
+  ai_criteria: '',
 })
 
 const errors = ref<Record<string, string>>({})
 const saving = ref(false)
 const saveError = ref<string | null>(null)
+const generating = ref(false)
+const criteriaError = ref<string | null>(null)
 
 const preview = ref<PreviewResult | null>(null)
 const previewing = ref(false)
@@ -63,8 +67,11 @@ const sortOptions = [
 
 const intervalPreview = computed(() => scanPerDay((Number(form.interval_min) || 0) * 60))
 
+const currentSearchText = computed(() =>
+  [form.name.trim(), form.keyword.trim()].filter(Boolean).join(' '),
+)
 const stalePreview = computed(
-  () => preview.value !== null && previewKeyword.value !== form.keyword.trim(),
+  () => preview.value !== null && previewKeyword.value !== currentSearchText.value,
 )
 
 function resetForm(): void {
@@ -82,8 +89,11 @@ function resetForm(): void {
   form.use_llm = watch?.use_llm ?? true
   form.notify = watch?.notify ?? true
   form.note = watch?.note ?? ''
+  form.ai_criteria = watch?.ai_criteria ?? ''
   errors.value = {}
   saveError.value = null
+  criteriaError.value = null
+  generating.value = false
   preview.value = null
   previewError.value = null
   previewKeyword.value = ''
@@ -125,13 +135,13 @@ function buildPayload(): WatchInput {
     use_llm: form.use_llm,
     notify: form.notify,
     note: form.note.trim(),
+    ai_criteria: form.ai_criteria.trim(),
   }
 }
 
 function validate(): Record<string, string> {
   const found: Record<string, string> = {}
-  if (!form.name.trim()) found.name = '给这条关注起个名字，回看时好认'
-  if (!form.keyword.trim()) found.keyword = '关键词不能为空，照闲鱼搜索框里那样写'
+  if (!form.name.trim()) found.name = '商品名不能为空，闲鱼搜索要用它'
   const pages = numeric(form.pages)
   if (pages === null || pages < 1 || pages > 10) found.pages = '页数填 1 到 10'
   const interval = numeric(form.interval_min)
@@ -146,18 +156,40 @@ function validate(): Record<string, string> {
   return found
 }
 
+async function generateCriteria(): Promise<void> {
+  const name = form.name.trim()
+  if (!name) {
+    errors.value = { ...errors.value, name: '先填商品名，才能生成分析标准' }
+    return
+  }
+  generating.value = true
+  criteriaError.value = null
+  try {
+    const result = await generateWatchCriteria({
+      name,
+      keyword: form.keyword.trim(),
+      note: form.note.trim(),
+    })
+    form.ai_criteria = result.criteria
+  } catch (problem) {
+    criteriaError.value = errorMessage(problem)
+  } finally {
+    generating.value = false
+  }
+}
+
 async function runPreview(): Promise<void> {
-  const keyword = form.keyword.trim()
-  if (!keyword) {
-    errors.value = { ...errors.value, keyword: '先填关键词，才能试抓' }
+  const name = form.name.trim()
+  if (!name) {
+    errors.value = { ...errors.value, name: '先填商品名，才能试抓' }
     return
   }
   previewing.value = true
   previewError.value = null
   try {
     const payload = buildPayload()
-    preview.value = await previewWatch({ ...payload, name: payload.name || keyword, pages: 1 })
-    previewKeyword.value = keyword
+    preview.value = await previewWatch({ ...payload, pages: 1 })
+    previewKeyword.value = currentSearchText.value
     await nextTick()
     previewSection.value?.scrollIntoView({ block: 'start' })
   } catch (problem) {
@@ -199,17 +231,24 @@ const scorePresets = [50, 60, 70, 80]
 
       <div class="grid grid-cols-2 gap-x-4 gap-y-4">
         <div class="col-span-2">
-          <FormField label="名称" :error="errors.name">
-            <input v-model="form.name" class="field" placeholder="比如：vivo X200 Pro 16+512" />
+          <FormField
+            label="商品名"
+            hint="同时作为关注名称；只用于闲鱼模糊搜索，不参与本地关键词判定"
+            :error="errors.name"
+          >
+            <input v-model="form.name" class="field" placeholder="比如：vivo X200 Pro" />
           </FormField>
         </div>
 
         <div class="col-span-2">
-          <FormField label="关键词" hint="照闲鱼搜索框里那样写" :error="errors.keyword">
+          <FormField
+            label="商品属性"
+            hint="空格/逗号分隔，如 16+512 国行 无拆修；搜索时会和商品名一起发给闲鱼，本地按这些属性判定（英寸/寸、2.5K/2K、15.6/16.1 寸这类写法会自动归一）。没写到的属性轻扣；写了别的值（如要 2K 却写 1080P、要 144Hz 却写 60Hz）按不符处理，不参与行情比价也不进推荐位；留空则不扣分也不过滤。修改后，不再匹配的旧商品会自动从本关注移除（独占商品从商品库删除，共享商品保留）"
+          >
             <input
               v-model="form.keyword"
               class="field font-mono"
-              placeholder="vivo x200 pro"
+              placeholder="16+512 国行 无拆修"
               autocomplete="off"
             />
           </FormField>
@@ -301,6 +340,32 @@ const scorePresets = [50, 60, 70, 80]
             ></textarea>
           </FormField>
         </div>
+
+        <div class="col-span-2">
+          <FormField
+            label="AI 分析标准"
+            hint="只给过线后的 AI 复核看，不参与规则打分。留空则用通用口径。"
+          >
+            <textarea
+              v-model="form.ai_criteria"
+              class="field field-area"
+              rows="5"
+              placeholder="必须满足：…&#10;一票否决：…&#10;可以妥协：…&#10;问卖家：…"
+            ></textarea>
+            <div class="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                :disabled="generating"
+                @click="generateCriteria"
+              >
+                <Icon :name="generating ? 'clock' : 'pulse'" :size="12" />
+                {{ generating ? '正在生成…' : '按商品名生成' }}
+              </button>
+            </div>
+          </FormField>
+          <InlineNote v-if="criteriaError" tone="error" class="mt-2">{{ criteriaError }}</InlineNote>
+        </div>
       </div>
 
       <section ref="previewSection" class="mt-6 border-t border-line pt-5">
@@ -363,7 +428,7 @@ const scorePresets = [50, 60, 70, 80]
           </div>
 
           <p class="truncate border-b border-line px-3 py-2 font-mono text-[10px] text-muted" :title="preview.filter">
-            筛选 {{ preview.filter || '无额外筛选' }}
+            搜索「{{ preview.search_text || currentSearchText }}」 · 筛选 {{ preview.filter || '无额外筛选' }}
           </p>
 
           <ul v-if="preview.items.length" class="divide-y divide-line">
@@ -385,7 +450,7 @@ const scorePresets = [50, 60, 70, 80]
           </ul>
 
           <p v-else class="px-4 py-6 text-[12px] leading-relaxed text-ink-2">
-            这一组词没抓到东西：把词改短一点，只留型号；或者关掉「个人闲置 / 包邮」再试。
+            这一组词没抓到东西：把商品名改短一点，只留型号；或者关掉「个人闲置 / 包邮」再试。
           </p>
 
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2">
@@ -395,11 +460,11 @@ const scorePresets = [50, 60, 70, 80]
         </div>
 
         <p v-else class="mt-3 text-[11.5px] leading-relaxed text-muted">
-          还没有试抓。填好关键词，点「试抓一次」：先看中位价和 6 条样例，觉得词对了再保存。
+          还没有试抓。填好商品名和属性，点「试抓一次」：先看中位价和 6 条样例，觉得词对了再保存。
         </p>
 
         <div v-if="stalePreview" class="mt-2">
-          <InlineNote tone="info">关键词改过了，上面还是上一次的样例。再试抓一次更准。</InlineNote>
+          <InlineNote tone="info">商品名或属性改过了，上面还是上一次的样例。再试抓一次更准。</InlineNote>
         </div>
       </section>
     </div>

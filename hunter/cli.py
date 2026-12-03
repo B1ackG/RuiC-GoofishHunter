@@ -152,8 +152,8 @@ def main(argv: list[str] | None = None) -> int:
     imp.set_defaults(func=cmd_import)
 
     add = sub.add_parser("add", help="新建关注")
-    add.add_argument("--name", required=True)
-    add.add_argument("--keyword", required=True)
+    add.add_argument("--name", required=True, help="商品名，同时用于闲鱼搜索")
+    add.add_argument("--keyword", default="", help="商品属性（空格分隔），本地判定用")
     add.add_argument("--pages", type=int, default=2)
     add.add_argument("--min-price", type=float, default=None)
     add.add_argument("--max-price", type=float, default=None)

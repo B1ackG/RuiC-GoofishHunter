@@ -194,8 +194,34 @@ def test_prompt_budget_trims_competitors_before_desc():
     assert "（竞品过多，已省略）" in prompt
 
 
-def test_prompt_version_is_v3():
-    assert llm.PROMPT_VERSION == "hunter-adj-3"
+def test_prompt_version_is_v4():
+    assert llm.PROMPT_VERSION == "hunter-adj-4"
+
+
+def test_prompt_includes_criteria_and_seller_story():
+    seller = SellerInfo(
+        seller_id="s1", nick="小明", credit_text="信用极好",
+        listings=[{"title": "vivo X200 Pro", "price": 2200, "status": "在售"}],
+        ratings=[{"feedback": "成色相符", "rate": 1, "rate_text": "好评", "role": "评价了卖家"}],
+        profile_summary="抽样在售 1 / 已售 0\n近期评价：评价了卖家好评：成色相符",
+    )
+    prompt = llm.build_prompt(
+        title="x", price=100, detail=None, seller=seller, market=MarketStats(),
+        result=ScoreResult(score=70, verdict="值得看"),
+        criteria="必须满足：国行无锁\n一票否决：进水",
+    )
+    assert "【本关注标准】" in prompt
+    assert "必须满足：国行无锁" in prompt
+    assert "抽样在售 1" in prompt
+    assert "成色相符" in prompt
+
+
+def test_prompt_empty_criteria_uses_default():
+    prompt = llm.build_prompt(
+        title="x", price=100, detail=None, seller=None, market=MarketStats(),
+        result=ScoreResult(score=40, verdict="观望"),
+    )
+    assert "没有单独标准" in prompt
 
 
 def test_prompt_mentions_images_and_seller_history():
@@ -329,3 +355,22 @@ def test_adjudicate_retries_once_on_timeout(monkeypatch):
     ))
     assert calls["n"] == 2
     assert payload["verdict"] == "buy"
+
+
+def test_generate_criteria_disables_thinking(monkeypatch):
+    class CriteriaClient(_FakeClient):
+        async def post(self, url, json=None, headers=None):
+            _FakeClient.last_body = json
+            return _FakeResponse({"choices": [{"message": {
+                "content": "必须满足：国行。一票否决：进水。可以妥协：原装配件。问卖家：能否验机。"
+            }}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", CriteriaClient)
+    text = asyncio.run(llm.generate_criteria(
+        name="vivo X200 Pro", keyword="16+512 国行", note="不要官翻",
+        settings={"llm_enabled": "1", "llm_api_key": "sk-test",
+                  "llm_base_url": "https://api.deepseek.com"},
+    ))
+    assert "一票否决" in text
+    assert _FakeClient.last_body["thinking"] == {"type": "disabled"}
+    assert _FakeClient.last_body.get("response_format") is None

@@ -27,7 +27,7 @@ from hunter.pipeline import Pipeline
 from hunter.scheduler import Scheduler
 from hunter.scoring import llm
 from hunter.scoring.market import build_market
-from hunter.scoring.rules import title_hits_keyword
+from hunter.scoring.rules import attribute_tokens, attributes_hit, search_text
 from hunter.web import control
 
 HUB = BrowserHub()
@@ -58,7 +58,8 @@ app = FastAPI(title="闲鱼猎手", version=__version__, lifespan=lifespan)
 # --------------------------------------------------------------------------- 入参
 class WatchIn(BaseModel):
     name: str = Field(min_length=1, max_length=60)
-    keyword: str = Field(min_length=1, max_length=120)
+    # 商品属性：可以为空；搜索用 name + keyword，本地只判定 keyword
+    keyword: str = Field(default="", max_length=120)
     sort: str = "newest"
     pages: int = Field(default=2, ge=1, le=10)
     personal_only: bool = True
@@ -70,6 +71,7 @@ class WatchIn(BaseModel):
     use_llm: bool = True
     notify: bool = True
     note: str = ""
+    ai_criteria: str = Field(default="", max_length=4000)
 
 
 class WatchPatch(BaseModel):
@@ -87,6 +89,7 @@ class WatchPatch(BaseModel):
     use_llm: Optional[bool] = None
     notify: Optional[bool] = None
     note: Optional[str] = None
+    ai_criteria: Optional[str] = Field(default=None, max_length=4000)
 
 
 class FeedbackIn(BaseModel):
@@ -117,6 +120,12 @@ class FollowupIn(BaseModel):
 
 class SettingsIn(BaseModel):
     values: dict[str, Any]
+
+
+class CriteriaIn(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    keyword: str = Field(default="", max_length=120)
+    note: str = ""
 
 
 # --------------------------------------------------------------------------- 基础
@@ -167,6 +176,22 @@ async def list_watches():
     return watches
 
 
+@app.post("/api/watches/generate-criteria")
+async def generate_watch_criteria(payload: CriteriaIn):
+    settings = repo.settings_all()
+    if not llm.enabled(settings):
+        raise HTTPException(400, "AI 未启用：先在设置里填好 API Key 并打开 AI 开关")
+    try:
+        text = await llm.generate_criteria(
+            name=payload.name, keyword=payload.keyword, note=payload.note, settings=settings,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"生成分析标准失败：{exc}") from exc
+    if not (text or "").strip():
+        raise HTTPException(502, "模型没有返回分析标准")
+    return {"criteria": text.strip()}
+
+
 @app.post("/api/watches", status_code=201)
 async def create_watch(payload: WatchIn):
     watch = Watch(**payload.model_dump())
@@ -177,20 +202,66 @@ async def create_watch(payload: WatchIn):
 
 @app.patch("/api/watches/{watch_id}")
 async def patch_watch(watch_id: int, payload: WatchPatch):
-    if repo.watch_get(watch_id) is None:
+    before = repo.watch_get(watch_id)
+    if before is None:
         raise HTTPException(404, "关注不存在")
     # exclude_unset：没传的字段不动。False / 0 / "" / None 都要写库，
     # 否则关掉开关、清空价格会看起来像「改了没保存」。
     fields = payload.model_dump(exclude_unset=True)
     repo.watch_update(watch_id, fields)
     watch = repo.watch_get(watch_id)
-    return watch.__dict__ if watch else {}
+    body = watch.__dict__ if watch else {}
+    if watch and (before.keyword or "").strip() != (watch.keyword or "").strip():
+        # 关键词变了：把旧商品里不再命中新属性的条目从本关注移除。
+        # 清理失败不能回滚已经保存的关键词，只提示并保留旧数据。
+        try:
+            pruned = repo.watch_items_prune_unmatched(watch_id, watch.keyword)
+        except Exception as exc:  # noqa: BLE001
+            pruned = {
+                "removed": 0, "removed_links": 0,
+                "deleted_items": 0, "kept_shared": 0,
+            }
+            BUS.emit("warn", f"关键词已保存，但清理旧商品失败：{exc}", watch=watch.name)
+        body["pruned"] = pruned
+        if pruned["removed"]:
+            BUS.emit(
+                "info",
+                f"商品属性已变，已从「{watch.name}」移除 "
+                f"{pruned['removed']} 条不再匹配的旧商品",
+                items_changed=True,
+            )
+    return body
 
 
 @app.delete("/api/watches/{watch_id}", status_code=204)
 async def delete_watch(watch_id: int):
     repo.watch_delete(watch_id)
     return Response(status_code=204)
+
+
+@app.get("/api/watches/{watch_id}/items/summary")
+async def watch_items_summary(watch_id: int):
+    if repo.watch_get(watch_id) is None:
+        raise HTTPException(404, "关注不存在")
+    return repo.watch_items_summary(watch_id)
+
+
+@app.delete("/api/watches/{watch_id}/items")
+async def clear_watch_items(watch_id: int):
+    """清空一个关注下保存的商品；共享商品只移除本关注的关联。"""
+    watch = repo.watch_get(watch_id)
+    if watch is None:
+        raise HTTPException(404, "关注不存在")
+    if PIPELINE.is_running() or PIPELINE.is_sweeping():
+        raise HTTPException(409, "正在扫描或复核，等这一轮结束再清空")
+    result = repo.watch_items_delete(watch_id)
+    BUS.emit(
+        "warn",
+        f"已清空「{watch.name}」{result['deleted_items']} 件独占商品"
+        f"（{result['kept_shared']} 件仍属于其他关注，只移除本关注记录）",
+        items_changed=True,
+    )
+    return result
 
 
 @app.post("/api/watches/{watch_id}/run")
@@ -498,19 +569,21 @@ async def preview(payload: WatchIn):
     repo.account_ensure(account)
     api = GoofishAPI(HUB, account)
     query = SearchQuery(
-        keyword=payload.keyword, sort=payload.sort,
+        keyword=search_text(payload.name, payload.keyword), sort=payload.sort,
         personal_only=payload.personal_only, free_shipping=payload.free_shipping,
         min_price=payload.min_price, max_price=payload.max_price,
     )
     try:
-        await HUB.ensure_login(account, keyword=payload.keyword)
+        await HUB.ensure_login(account, keyword=query.keyword)
         cards = await api.search_page(query, 1)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"试抓失败：{exc}") from exc
     prices = [
         (card.price, "")
         for card in cards
-        if card.price and title_hits_keyword(card.title or "", payload.keyword, payload.note)
+        if card.price and attributes_hit(
+            card.title or "", payload.keyword, payload.note, desc=" ".join(card.tags or [])
+        )
     ]
     market = build_market(prices, item_spec="", min_samples=1)
     return {
@@ -520,6 +593,8 @@ async def preview(payload: WatchIn):
         "maximum": market.maximum,
         "items": [card.__dict__ | {"raw": None} for card in cards[:12]],
         "filter": query.search_filter,
+        "search_text": query.keyword,
+        "attributes": attribute_tokens(payload.keyword),
     }
 
 

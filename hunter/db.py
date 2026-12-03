@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS watches (
     use_llm       INTEGER NOT NULL DEFAULT 1,
     notify        INTEGER NOT NULL DEFAULT 1,
     note          TEXT DEFAULT '',
+    ai_criteria   TEXT DEFAULT '',
     created_at    TEXT NOT NULL,
     last_run_at   TEXT,
     next_run_at   TEXT
@@ -146,6 +147,8 @@ CREATE TABLE IF NOT EXISTS sellers (
     rate_total   INTEGER,
     tags_json    TEXT DEFAULT '[]',
     raw_json     TEXT,
+    profile_json TEXT,
+    profile_at   TEXT,
     fetched_at   TEXT NOT NULL
 );
 
@@ -258,6 +261,9 @@ DEFAULT_SETTINGS = {
     "contact_pace_sec": "4",        # 点击发送前的软节流（秒）
     "contact_desktop_fallback": "0",# 移动端 H5 不可用时，是否允许拉起可见桌面窗
     "contact_max_len": "500",       # 单条话术上限
+    "seller_profile_pages": "2",    # AI 复核前补卖家在售/评价，最多翻几页
+    "seller_profile_ttl_hours": "24",
+    "seller_profile_budget": "8",   # 每轮自动复核最多补几个卖家画像
 }
 
 
@@ -416,6 +422,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
               AND COALESCE(llm_error, '') = ''
               AND json_extract(llm_json, '$.error') IS NOT NULL"""
     )
+    _add_columns(conn, "watches", {"ai_criteria": "TEXT DEFAULT ''"})
+    _add_columns(
+        conn,
+        "sellers",
+        {
+            "profile_json": "TEXT",
+            "profile_at": "TEXT",
+        },
+    )
+
     # 函数内 import：避免 db -> llm -> httpx 的模块加载链拖慢 CLI 启动
     from hunter.scoring.llm import PROMPT_VERSION
 

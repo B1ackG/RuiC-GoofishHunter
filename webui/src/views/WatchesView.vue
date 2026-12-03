@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import { deleteWatch, getWatches, patchWatch, runWatch, type Watch } from '../api'
+import {
+  clearWatchItems,
+  deleteWatch,
+  getWatchItemsSummary,
+  getWatches,
+  patchWatch,
+  runWatch,
+  type Watch,
+} from '../api'
 import { useAsyncData } from '../lib/useAsync'
 import { useNow } from '../lib/useNow'
 import { useRowIntro } from '../lib/useRowIntro'
@@ -29,6 +37,13 @@ const editing = ref<Watch | null>(null)
 const overrides = ref<Record<number, boolean>>({})
 const busy = ref<Record<number, boolean>>({})
 const confirmDelete = ref<number | null>(null)
+const clearTarget = ref<{
+  watch: Watch
+  items: number
+  exclusive: number
+  shared: number
+} | null>(null)
+const clearing = ref(false)
 
 const rows = computed(() => watchList.value ?? [])
 const { fresh: freshRows, sync: syncRows } = useRowIntro()
@@ -56,7 +71,14 @@ function closeDrawer(): void {
 function onSaved(saved: Watch): void {
   const wasEditing = editing.value !== null
   drawerOpen.value = false
-  toast.success(wasEditing ? `已保存「${saved.name}」` : `已建好「${saved.name}」，下一轮自动扫`)
+  const pruned = saved.pruned?.removed ?? 0
+  const shared = saved.pruned?.kept_shared ?? 0
+  const cleanup = pruned
+    ? `，已移除 ${pruned} 条不再匹配的旧商品${shared ? `（${shared} 条与其他关注共享，已保留）` : ''}`
+    : ''
+  toast.success(
+    (wasEditing ? `已保存「${saved.name}」` : `已建好「${saved.name}」，下一轮自动扫`) + cleanup,
+  )
   editing.value = null
   void reloadWatches()
 }
@@ -117,6 +139,42 @@ async function removeWatch(watch: Watch): Promise<void> {
     const nextBusy = { ...busy.value }
     delete nextBusy[watch.id]
     busy.value = nextBusy
+  }
+}
+
+async function askClear(watch: Watch): Promise<void> {
+  if (busy.value[watch.id]) return
+  busy.value = { ...busy.value, [watch.id]: true }
+  try {
+    const summary = await getWatchItemsSummary(watch.id)
+    if (!summary.items) {
+      toast.info(`「${watch.name}」还没有保存的商品`)
+      return
+    }
+    clearTarget.value = { watch, ...summary }
+  } catch (problem) {
+    toast.error(problem instanceof Error ? problem.message : '读取商品数量失败，再试一次。')
+  } finally {
+    const nextBusy = { ...busy.value }
+    delete nextBusy[watch.id]
+    busy.value = nextBusy
+  }
+}
+
+async function doClear(): Promise<void> {
+  const target = clearTarget.value
+  if (!target || clearing.value) return
+  clearing.value = true
+  try {
+    const result = await clearWatchItems(target.watch.id)
+    const shared = result.kept_shared ? `，另有 ${result.kept_shared} 件仍属于其他关注已保留` : ''
+    toast.success(`已清空「${target.watch.name}」：删除 ${result.deleted_items} 件商品${shared}`)
+    clearTarget.value = null
+    await reloadWatches()
+  } catch (problem) {
+    toast.error(problem instanceof Error ? problem.message : '清空没成功，再试一次。')
+  } finally {
+    clearing.value = false
   }
 }
 
@@ -309,6 +367,16 @@ onMounted(() => {
                       <button
                         type="button"
                         class="iconbtn h-8 w-8"
+                        :disabled="busy[watch.id]"
+                        title="清空该关注已保存的商品"
+                        :aria-label="`清空 ${watch.name} 的商品`"
+                        @click="askClear(watch)"
+                      >
+                        <Icon name="ban" :size="13" />
+                      </button>
+                      <button
+                        type="button"
+                        class="iconbtn h-8 w-8"
                         title="编辑关注"
                         :aria-label="`编辑 ${watch.name}`"
                         @click="openEdit(watch)"
@@ -337,6 +405,42 @@ onMounted(() => {
         </div>
       </div>
     </template>
+
+    <div
+      v-if="clearTarget"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 px-4"
+      @click.self="clearTarget = null"
+    >
+      <div class="w-full max-w-[460px] rounded-[14px] border border-line bg-paper p-5 shadow-2xl">
+        <h3 class="text-[15px] font-semibold text-ink">清空「{{ clearTarget.watch.name }}」的商品？</h3>
+        <p class="mt-2 text-[12px] leading-relaxed text-ink-2">
+          将移除这个关注下保存的
+          <span class="num text-ink">{{ clearTarget.items }}</span> 件商品记录。
+        </p>
+        <p v-if="clearTarget.exclusive" class="mt-1.5 text-[12px] leading-relaxed text-ink-2">
+          其中 <span class="num text-red">{{ clearTarget.exclusive }}</span> 件只属于这个关注，
+          会从商品库彻底删除（连同聊天记录）；
+          <template v-if="clearTarget.shared">
+            另外 {{ clearTarget.shared }} 件还属于其他关注，只移除本关注的评分、快照、告警和 AI 对话。
+          </template>
+        </p>
+        <p v-else class="mt-1.5 text-[12px] leading-relaxed text-ink-2">
+          这些商品都还属于其他关注，只会移除本关注的评分、快照、告警和 AI 对话，不会从商品库删除。
+        </p>
+        <p class="mt-2 text-[11px] leading-relaxed text-red">此操作不可撤销。</p>
+        <div class="mt-4 flex items-center justify-end gap-2">
+          <button type="button" class="btn btn-ghost btn-sm" @click="clearTarget = null">取消</button>
+          <button
+            type="button"
+            class="btn btn-danger btn-sm"
+            :disabled="clearing"
+            @click="doClear"
+          >
+            {{ clearing ? '清空中…' : '确认清空' }}
+          </button>
+        </div>
+      </div>
+    </div>
 
     <WatchDrawer :open="drawerOpen" :watch="editing" @close="closeDrawer" @saved="onSaved" />
   </div>

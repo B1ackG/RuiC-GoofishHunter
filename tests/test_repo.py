@@ -19,10 +19,12 @@ def test_watch_crud(fresh_db):
     watch = _watch()
     assert watch.id
     assert repo.watch_get(watch.id).name == "vivo"
-    repo.watch_update(watch.id, {"min_score": 75, "enabled": False, "min_price": 1500})
+    repo.watch_update(watch.id, {"min_score": 75, "enabled": False, "min_price": 1500,
+                                "ai_criteria": "必须国行"})
     updated = repo.watch_get(watch.id)
     assert updated.min_score == 75 and updated.enabled is False
     assert updated.min_price == 1500
+    assert updated.ai_criteria == "必须国行"
     repo.watch_update(watch.id, {"min_price": None, "note": ""})
     updated = repo.watch_get(watch.id)
     assert updated.min_price is None and updated.note == ""
@@ -54,6 +56,19 @@ def test_market_prices_skip_title_mismatch(fresh_db):
     watch = _watch()
     repo.item_upsert_card(_card("1001", 2400))
     repo.item_upsert_card(_card("1002", 99, title="充电器 通用"))
+    repo.snapshot_add("1001", watch.id, 2400, 1)
+    repo.snapshot_add("1002", watch.id, 99, 1)
+    prices = repo.market_prices(watch.id)
+    assert [price for price, _ in prices] == [2400.0]
+
+
+def test_market_prices_include_attribute_hit_in_desc(fresh_db):
+    watch = _watch()
+    repo.watch_update(watch.id, {"keyword": "16+512 国行"})
+    repo.item_upsert_card(_card("1001", 2400, title="vivo X200 Pro 16+512"))
+    repo.item_upsert_card(_card("1002", 99, title="vivo X200 Pro 16+512 配件"))
+    with repo.db() as conn:
+        conn.execute("UPDATE items SET desc = '国行在保，个人自用' WHERE item_id = '1001'")
     repo.snapshot_add("1001", watch.id, 2400, 1)
     repo.snapshot_add("1002", watch.id, 99, 1)
     prices = repo.market_prices(watch.id)
@@ -315,6 +330,87 @@ def test_backfill_marks_legacy_sold_status_once(fresh_db):
     assert repo.item_get("1001")["sold_at"] is None
 
 
+def test_watch_items_clear_keeps_shared_items(fresh_db):
+    w1 = _watch("a")
+    w2 = _watch("b")
+    repo.item_upsert_card(_card("only-a", 2400))
+    repo.item_upsert_card(_card("shared", 2500))
+    repo.score_upsert("only-a", w1.id, ScoreResult(score=80, verdict="值得看"))
+    repo.score_upsert("shared", w1.id, ScoreResult(score=70, verdict="观望"))
+    repo.score_upsert("shared", w2.id, ScoreResult(score=90, verdict="强烈推荐"))
+    repo.snapshot_add("only-a", w1.id, 2400, 1)
+    repo.snapshot_add("shared", w1.id, 2500, 1)
+    repo.snapshot_add("shared", w2.id, 2500, 1)
+
+    assert repo.watch_items_summary(w1.id) == {"items": 2, "exclusive": 1, "shared": 1}
+
+    result = repo.watch_items_delete(w1.id)
+    assert result["deleted_items"] == 1
+    assert result["kept_shared"] == 1
+    assert result["deleted_links"] >= 3
+
+    assert repo.item_get("only-a") is None
+    assert repo.item_get("shared") is not None
+    assert repo.score_get("shared", w1.id) is None
+    assert repo.score_get("shared", w2.id)["score"] == 90
+    assert repo.watch_items_summary(w1.id)["items"] == 0
+
+    with repo.db() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM snapshots WHERE watch_id = ?", (w1.id,)
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM snapshots WHERE watch_id = ?", (w2.id,)
+        ).fetchone()[0] == 1
+
+
+def test_watch_items_clear_handles_empty_watch(fresh_db):
+    watch = _watch()
+    assert repo.watch_items_summary(watch.id) == {"items": 0, "exclusive": 0, "shared": 0}
+    assert repo.watch_items_delete(watch.id)["deleted_items"] == 0
+
+
+def test_watch_items_prune_unmatched_keeps_global_and_shared(fresh_db):
+    w1 = _watch("a")
+    w2 = _watch("b")
+    titles = {
+        "old": "vivo X200 Pro 16+512 国行",
+        "keep": "vivo X200 Pro 12+256 国行",
+        "shared": "vivo X200 Pro 16+512 国行",
+    }
+    for item_id, title in titles.items():
+        repo.item_upsert_card(_card(item_id, 2400, title))
+        repo.snapshot_add(item_id, w1.id, 2400, 1)
+        repo.score_upsert(item_id, w1.id, ScoreResult(score=80, verdict="值得看"))
+    repo.score_upsert("shared", w2.id, ScoreResult(score=90, verdict="强烈推荐"))
+
+    result = repo.watch_items_prune_unmatched(w1.id, "12+256 国行")
+    assert result == {
+        "removed": 2, "removed_links": 4, "deleted_items": 1, "kept_shared": 1,
+    }
+
+    # 本关注里不匹配的关联被移除；匹配的保留
+    assert repo.score_get("old", w1.id) is None
+    assert repo.score_get("shared", w1.id) is None
+    assert repo.score_get("keep", w1.id)["score"] == 80
+    # 共享商品在其他关注下不受影响；独占旧商品从 items 删除
+    assert repo.score_get("shared", w2.id)["score"] == 90
+    assert repo.item_get("old") is None
+    assert repo.item_get("shared") is not None
+    assert repo.watch_items_summary(w1.id) == {"items": 1, "exclusive": 1, "shared": 0}
+
+
+def test_watch_items_prune_unmatched_noop_without_attributes(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=80, verdict="值得看"))
+
+    assert repo.watch_items_prune_unmatched(watch.id, "") == {
+        "removed": 0, "removed_links": 0, "deleted_items": 0, "kept_shared": 0,
+    }
+    assert repo.score_get("1001", watch.id)["score"] == 80
+
+
 # --------------------------------------------------------------------------- 风控退避 / 复核预算
 def test_account_risk_backoff_follows_sequence_and_clears(fresh_db):
     repo.account_ensure("default")
@@ -493,6 +589,31 @@ def test_seller_credit_change_marks_stale(fresh_db):
     assert repo.score_get("1001", watch.id)["llm_stale"] is False
 
     repo.seller_upsert(SellerInfo(**{**base, "credit_text": "信用较差"}))
+    assert repo.score_get("1001", watch.id)["llm_stale"] is True
+
+
+def test_seller_upsert_keeps_profile_json(fresh_db):
+    from hunter.models import SellerInfo
+
+    repo.seller_upsert(SellerInfo(
+        seller_id="s1", nick="小明", credit_text="信用极好",
+        listings=[{"title": "vivo", "price": 2200, "status": "在售"}],
+        profile_summary="抽样在售 1 / 已售 0",
+    ))
+    repo.seller_upsert(SellerInfo(seller_id="s1", nick="小明改名", credit_text="信用极好"))
+    cached = repo.seller_get("s1")
+    assert cached["nick"] == "小明改名"
+    assert "vivo" in (cached.get("profile_json") or "")
+    assert cached["profile"]["summary"].startswith("抽样")
+
+
+def test_watch_criteria_change_marks_stale(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(_card("1001"))
+    _score("1001", watch.id)
+    _llm("1001", watch.id)
+    assert repo.score_get("1001", watch.id)["llm_stale"] is False
+    repo.watch_update(watch.id, {"ai_criteria": "必须国行无锁"})
     assert repo.score_get("1001", watch.id)["llm_stale"] is True
 
 

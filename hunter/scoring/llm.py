@@ -20,7 +20,7 @@ import httpx
 
 from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo
 
-PROMPT_VERSION = "hunter-adj-3"
+PROMPT_VERSION = "hunter-adj-4"
 MIN_SCORE = 60
 MAX_TOKENS = 2600
 LLM_TIMEOUT = 75
@@ -36,6 +36,7 @@ SYSTEM = """你是二手数码的老买家兼议价顾问。你的任务不是�
 如果用户随消息附了商品实拍图，必须核对图片与文字是否一致（外观、接口、屏幕、拆修痕迹）；
 图片看不清或没有图就直说，不要编造型号、成色或瑕疵。
 如果附了卖家回复，要判断对方是否正面回答了问题、有没有前后矛盾，并据此更新结论。
+如果【本关注标准】不是「没有单独标准」，必须优先遵守其中的必须满足和一票否决。
 判定口径：
 - buy：价格明显低于同规格行情，且没有硬伤，可以直接聊；
 - watch：有疑点或价格一般，值得问清楚再决定；
@@ -79,6 +80,9 @@ USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
 
 【规则分】
 {score_block}
+
+【本关注标准】
+{criteria_block}
 
 【实拍图】
 {image_block}
@@ -206,6 +210,14 @@ def _seller_block(seller: Optional[SellerInfo]) -> str:
     line = "、".join(parts)
     if seller.tags:
         line += "\n标签：" + "、".join(seller.tags[:4])
+    if seller.profile_summary:
+        line += "\n" + seller.profile_summary[:800]
+    elif seller.listings or seller.ratings:
+        from hunter.goofish.parsers import seller_story
+
+        story = seller_story(seller.listings, seller.ratings)
+        if story:
+            line += "\n" + story[:800]
     return line
 
 
@@ -336,6 +348,13 @@ def _score_block(result: ScoreResult) -> str:
     return "\n".join(parts)
 
 
+def _criteria_block(text: str) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return "没有单独标准，按通用二手数码口径判断。"
+    return cleaned[:1200]
+
+
 def _desc_block(text: str, limit: int) -> str:
     text = (text or "").strip()
     if not text:
@@ -401,6 +420,7 @@ def _render(
     image_block: str,
     desc_block: str,
     reply_block: str,
+    criteria_block: str,
 ) -> str:
     return USER_TEMPLATE.format(
         title=title,
@@ -426,6 +446,7 @@ def _render(
         image_block=image_block,
         desc_block=desc_block,
         reply_block=reply_block,
+        criteria_block=criteria_block,
     )
 
 
@@ -444,6 +465,7 @@ def build_prompt(
     images: Optional[list[str]] = None,
     seller_reply: str = "",
     history: Optional[list[dict]] = None,
+    criteria: str = "",
 ) -> str:
     labels = detail.labels if detail else {}
     item = item or {}
@@ -474,6 +496,7 @@ def build_prompt(
         score_block=_score_block(result),
         image_block=_image_block(min(len(images or []), MAX_IMAGES)),
         reply_block=_reply_block(seller_reply, history),
+        criteria_block=_criteria_block(criteria),
     )
 
     def render(comp_block: str, track_block: Optional[dict], desc_limit: int) -> str:
@@ -588,6 +611,7 @@ async def adjudicate(
     images: Optional[list[str]] = None,
     seller_reply: str = "",
     history: Optional[list[dict]] = None,
+    criteria: str = "",
 ) -> Optional[dict[str, Any]]:
     if not enabled(settings):
         return None
@@ -602,7 +626,7 @@ async def adjudicate(
             title=title, price=price, detail=detail, seller=seller, market=market, result=result,
             item=item, track=track, competitors=competitors,
             competitor_limit=max(1, min(int(settings.get("llm_competitor_n") or MAX_COMPETITORS), 8)),
-            images=images, seller_reply=seller_reply, history=history,
+            images=images, seller_reply=seller_reply, history=history, criteria=criteria,
         )
         sent_images = min(len(images or []), MAX_IMAGES)
         body = build_request(model, prompt, base_url, images=images)
@@ -652,3 +676,37 @@ async def adjudicate(
         }
     except Exception as exc:  # noqa: BLE001 - AI 失败不应该打断采集
         return {"error": f"{type(exc).__name__}: {exc}", "prompt_version": PROMPT_VERSION, "model": model}
+
+
+async def generate_criteria(*, name: str, keyword: str = "", note: str = "",
+                            settings: dict[str, str]) -> str:
+    """根据关注名/属性/备注生成一份给复核模型用的分析标准，不是 JSON。"""
+    if not enabled(settings):
+        return ""
+    base_url = (settings.get("llm_base_url") or "https://api.deepseek.com").rstrip("/")
+    model = settings.get("llm_model") or "deepseek-flash"
+    prompt = (
+        "你是二手交易分析标准的作者。根据关注名称、商品属性和备注，写一份给复核模型用的"
+        "【分析标准】（中文，400–800 字）。必须包含四段：必须满足、一票否决、可以妥协、问卖家什么。"
+        "不要 Markdown 标题堆砌，不要 JSON。\n"
+        f"关注名：{name}\n"
+        f"属性：{keyword or '（无）'}\n"
+        f"备注：{note or '（无）'}\n"
+    )
+    body: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.4,
+        "max_tokens": 1200,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if is_official_deepseek(base_url):
+        body["thinking"] = {"type": "disabled"}
+    headers = {
+        "Authorization": f"Bearer {_api_key(settings)}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+        payload = await _post(client, f"{base_url}/chat/completions", body, headers)
+    text = _message_text(payload).strip()
+    text = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
+    return text[:4000]

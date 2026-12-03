@@ -34,7 +34,7 @@ from hunter.notify import digest_text, format_alert, in_quiet_hours, send
 from hunter.scoring import llm
 from hunter.scoring import images as image_tools
 from hunter.scoring.market import build_market
-from hunter.scoring.rules import score_item
+from hunter.scoring.rules import score_item, search_text
 
 
 class Pipeline:
@@ -42,6 +42,7 @@ class Pipeline:
         self.hub = hub or BrowserHub()
         self._running: set[int] = set()
         self._account_sellers_fetched: dict[int, int] = {}
+        self._account_profiles_fetched: dict[int, int] = {}
         self._sweeping = False
         self._adjudicating: set[str] = set()
         self._sending: set[str] = set()
@@ -69,16 +70,18 @@ class Pipeline:
 
         self._running.add(watch_id)
         self._account_sellers_fetched[watch_id] = 0
+        self._account_profiles_fetched[watch_id] = 0
         run_id = repo.run_start(watch_id)
         stats = {"found": 0, "new": 0, "scored": 0, "alerted": 0, "failed_detail": 0,
                  "status_checked": 0, "gone": 0}
-        BUS.emit("info", f"开始扫描「{watch.name}」：{watch.keyword}", watch=watch.name, run=run_id)
+        BUS.emit("info", f"开始扫描「{watch.name}」：{search_text(watch.name, watch.keyword)}",
+                 watch=watch.name, run=run_id)
 
         try:
             # 同一个账号的页面只能被一轮扫描使用：否则一轮在导航、另一轮在 evaluate，
             # 页面会被互相关掉（TargetClosedError）或把网关打成超时。
             async with self.hub.session_lock(account):
-                await self.hub.ensure_login(account, keyword=watch.keyword)
+                await self.hub.ensure_login(account, keyword=search_text(watch.name, watch.keyword))
                 api = GoofishAPI(self.hub, account)
 
                 cards = await self._collect(api, watch)
@@ -215,7 +218,8 @@ class Pipeline:
 
     async def _collect(self, api: GoofishAPI, watch: Watch) -> list:
         query = SearchQuery(
-            keyword=watch.keyword,
+            # 商品名负责闲鱼模糊召回，属性只做本地判定；搜索时两者一起发
+            keyword=search_text(watch.name, watch.keyword),
             sort=watch.sort,
             personal_only=watch.personal_only,
             free_shipping=watch.free_shipping,
@@ -413,7 +417,7 @@ class Pipeline:
         if cached:
             merged = _merge_seller(seller, cached)
             if seller:
-                repo.seller_upsert(merged)   # 缓存里的老记录会随每次详情补齐
+                repo.seller_upsert(merged)   # 缓存里的老记录会随每次详情补齐；画像 JSON 不会被空值冲掉
             return merged
         if seller:
             repo.seller_upsert(seller)
@@ -442,6 +446,76 @@ class Pipeline:
         if merged:
             repo.seller_upsert(merged)
         return merged
+
+    async def _enrich_seller_profile(
+        self,
+        seller: Optional[SellerInfo],
+        watch: Optional[Watch],
+        settings: dict,
+        *,
+        force: bool = False,
+    ) -> Optional[SellerInfo]:
+        """只在 AI 复核前补在售/评价。规则打分阶段不走这条。"""
+        if not seller or not seller.seller_id:
+            return seller
+        ttl_hours = max(1, int(settings.get("seller_profile_ttl_hours") or 24))
+        cached = repo.seller_get(seller.seller_id)
+        if cached:
+            seller = _merge_seller(seller, cached)
+            if _hours_since(cached.get("profile_at")) < ttl_hours and (
+                seller.profile_summary or seller.listings or seller.ratings
+            ):
+                return seller
+        watch_id = watch.id or 0 if watch else 0
+        if not force:
+            budget = max(0, int(settings.get("seller_profile_budget") or 8))
+            used = self._account_profiles_fetched.setdefault(watch_id, 0)
+            if used >= budget:
+                return seller
+        account = self._account_for(watch) if watch else self._default_account()
+        try:
+            await self.hub.ensure_login(account)
+            api = GoofishAPI(self.hub, account)
+            if not hasattr(api, "seller_profile"):
+                return seller
+            pages = max(1, min(int(settings.get("seller_profile_pages") or 2), 3))
+            profile = await api.seller_profile(seller.seller_id, pages=pages)
+        except Exception:  # noqa: BLE001 - 画像失败不能挡复核
+            return seller
+        if not force:
+            self._account_profiles_fetched[watch_id] = (
+                self._account_profiles_fetched.get(watch_id, 0) + 1
+            )
+        if not profile:
+            return seller
+        seller.listings = profile.get("listings") or []
+        seller.ratings = profile.get("ratings") or []
+        seller.seller_rate = profile.get("seller_rate") or ""
+        seller.buyer_rate = profile.get("buyer_rate") or ""
+        seller.profile_summary = profile.get("summary") or ""
+        repo.seller_upsert(seller)
+        return seller
+
+    async def _llm_call(self, entry: dict, watch: Optional[Watch], settings: dict, **extra):
+        item = entry["item"]
+        result = entry["result"]
+        seller = await self._enrich_seller_profile(
+            entry.get("seller"), watch, settings, force=extra.pop("force_profile", True)
+        )
+        extras = self._llm_context(item, int(watch.id) if watch and watch.id else 0, settings)
+        extras["images"] = await self._llm_images(item, settings)
+        extras.update(extra)
+        return await llm.adjudicate(
+            title=item.get("title", ""),
+            price=item.get("price"),
+            detail=entry.get("detail"),
+            seller=seller,
+            market=result.market or MarketStats(),
+            result=result,
+            settings=settings,
+            criteria=(watch.ai_criteria if watch else "") or "",
+            **extras,
+        )
 
     def _score_dict(self, result: ScoreResult) -> dict:
         market = result.market or MarketStats()
@@ -723,20 +797,7 @@ class Pipeline:
 
         async def run(entry):
             async with semaphore:
-                result = entry["result"]
-                item = entry["item"]
-                extras = self._llm_context(item, int(watch.id), settings)
-                extras["images"] = await self._llm_images(item, settings)
-                payload = await llm.adjudicate(
-                    title=item.get("title", ""),
-                    price=item.get("price"),
-                    detail=entry["detail"],
-                    seller=entry["seller"],
-                    market=result.market or MarketStats(),
-                    result=result,
-                    settings=settings,
-                    **extras,
-                )
+                payload = await self._llm_call(entry, watch, settings, force_profile=False)
                 item_id = entry["item"]["item_id"]
                 if payload:
                     repo.score_set_llm(item_id, watch.id, payload)
@@ -782,19 +843,8 @@ class Pipeline:
 
         self._adjudicating.add(item_id)
         try:
-            result = entry["result"]
-            extras = self._llm_context(entry["item"], int(row["watch_id"]), settings)
-            extras["images"] = await self._llm_images(entry["item"], settings)
-            payload = await llm.adjudicate(
-                title=entry["item"].get("title", ""),
-                price=entry["item"].get("price"),
-                detail=entry["detail"],
-                seller=entry["seller"],
-                market=result.market or MarketStats(),
-                result=result,
-                settings=settings,
-                **extras,
-            )
+            watch = repo.watch_get(int(row["watch_id"]))
+            payload = await self._llm_call(entry, watch, settings, force_profile=True)
         finally:
             self._adjudicating.discard(item_id)
 
@@ -841,19 +891,9 @@ class Pipeline:
 
         self._adjudicating.add(item_id)
         try:
-            extras = self._llm_context(entry["item"], target_watch, settings)
-            extras["images"] = await self._llm_images(entry["item"], settings)
-            payload = await llm.adjudicate(
-                title=entry["item"].get("title", ""),
-                price=entry["item"].get("price"),
-                detail=entry["detail"],
-                seller=entry["seller"],
-                market=entry["result"].market or MarketStats(),
-                result=entry["result"],
-                settings=settings,
-                seller_reply=text,
-                history=history,
-                **extras,
+            watch = repo.watch_get(target_watch)
+            payload = await self._llm_call(
+                entry, watch, settings, seller_reply=text, history=history, force_profile=True,
             )
         finally:
             self._adjudicating.discard(item_id)
@@ -917,18 +957,8 @@ class Pipeline:
                     fail += 1
                     continue
                 watch_id = int(row["watch_id"])
-                extras = self._llm_context(entry["item"], watch_id, settings)
-                extras["images"] = await self._llm_images(entry["item"], settings)
-                payload = await llm.adjudicate(
-                    title=entry["item"].get("title", ""),
-                    price=entry["item"].get("price"),
-                    detail=entry["detail"],
-                    seller=entry["seller"],
-                    market=entry["result"].market or MarketStats(),
-                    result=entry["result"],
-                    settings=settings,
-                    **extras,
-                )
+                watch = repo.watch_get(watch_id)
+                payload = await self._llm_call(entry, watch, settings, force_profile=True)
                 if payload and payload.get("verdict"):
                     repo.score_set_llm(item_id, watch_id, payload)
                     ok += 1
@@ -1158,6 +1188,18 @@ def _merge_seller(base: Optional[SellerInfo], cached: dict) -> SellerInfo:
         rate_total=cached.get("rate_total"),
         tags=cached.get("tags") or [],
     )
+    profile = cached.get("profile") if isinstance(cached.get("profile"), dict) else {}
+    if not profile and cached.get("profile_json"):
+        try:
+            profile = json.loads(cached["profile_json"])
+        except (TypeError, json.JSONDecodeError):
+            profile = {}
+    if isinstance(profile, dict) and profile:
+        merged.listings = profile.get("listings") or []
+        merged.ratings = profile.get("ratings") or []
+        merged.seller_rate = profile.get("seller_rate") or ""
+        merged.buyer_rate = profile.get("buyer_rate") or ""
+        merged.profile_summary = profile.get("summary") or ""
     if base:
         merged.nick = merged.nick or base.nick
         merged.city = merged.city or base.city

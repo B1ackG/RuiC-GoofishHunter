@@ -41,6 +41,9 @@ NEXT_PAGE_SELECTOR = (
 SEARCH_API = "mtop.taobao.idlemtopsearch.pc.search"
 DETAIL_API = "mtop.taobao.idle.pc.detail"
 SELLER_HEAD_API = "mtop.idle.web.user.page.head"
+SELLER_ITEM_API = "mtop.idle.web.xyh.item.list"
+SELLER_RATE_API = "mtop.idle.web.trade.rate.list"
+SCROLL_JS = "window.scrollBy(0, Math.floor(Math.random() * 420) + 160)"
 
 # ---------------------------------------------------------------- 私信（唯一的写操作）
 CHAT_URL = "https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}"
@@ -372,6 +375,9 @@ class BrowserHub:
                     "has_touch": True,
                 }
             )
+        from hunter.goofish.fingerprint import apply_to_options, load_fingerprint
+
+        options = apply_to_options(options, load_fingerprint(account), mobile=use_mobile)
         if RUNTIME.proxy:
             options["proxy"] = {"server": RUNTIME.proxy}
         else:
@@ -546,10 +552,19 @@ class BrowserHub:
             self._pages[account] = page
         return page
 
+    async def _linger(self, page, *, min_s: float = 1.0, max_s: float = 2.0) -> None:
+        """首页/搜索页停一下再轻滚，别一打开就打接口。"""
+        await asyncio.sleep(random.uniform(min_s, max_s))
+        try:
+            await page.evaluate(SCROLL_JS)
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(random.uniform(0.6, 1.2))
+
     async def goto_home(self, account: str) -> None:
         page = await self.page(account)
         await page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
-        await asyncio.sleep(random.uniform(1.0, 2.0))
+        await self._linger(page)
 
     def _acquire_profile_lock(self, account: str, profile: Path) -> None:
         """同一账号的浏览器 profile 不能被两个进程同时打开。"""
@@ -664,7 +679,8 @@ class BrowserHub:
         page = await self.page(account)
         if not str(page.url).startswith(HOME.rstrip("/")):
             await self.goto_home(account)
-        await asyncio.sleep(random.uniform(0.6, 1.2))
+        else:
+            await self._linger(page, min_s=0.6, max_s=1.2)
         target = SEARCH_PAGE.format(keyword=quote(keyword or "iphone"))
         try:
             async with page.expect_response(
@@ -679,9 +695,14 @@ class BrowserHub:
             if str(page.url).startswith(("https://passport.", "https://login.")):
                 raise LoginRequired("预热时被跳转到登录页，登录态已失效") from exc
             raise LoginRequired(f"预热失败：页面没有发出搜索请求（{exc}）") from exc
-        await asyncio.sleep(random.uniform(0.8, 1.6))
+        await self._linger(page, min_s=0.8, max_s=1.6)
         if "passport.goofish.com" in page.url or "login.taobao.com" in page.url:
             raise LoginRequired("预热时被跳转到登录页，登录态已失效")
+        mode = self._modes.get(account)
+        if mode and len(mode) >= 3 and mode[2]:
+            from hunter.goofish.fingerprint import capture_and_save
+
+            await capture_and_save(page, account, mobile=True)
         self._warmed.add(account)
         print(f"[session] {account} 已预热（关键词 {keyword or 'iphone'}）")
 
@@ -720,7 +741,7 @@ class BrowserHub:
             self._cooldown_until[account] = time.monotonic() + RUNTIME.cooldown_sec
             raise RiskControl(ret_text)
 
-        await asyncio.sleep(random.uniform(1.0, 1.8))
+        await self._linger(page, min_s=1.0, max_s=1.8)
         if personal_only:
             filtered = await self._click_filter(page, "个人闲置")
             if filtered:
@@ -1085,6 +1106,11 @@ class BrowserHub:
             json.dumps({k: v for k, v in preserved.items() if v}, ensure_ascii=False, indent=1),
             encoding="utf-8",
         )
+        from hunter.goofish.fingerprint import fingerprint_from_snapshot, is_mobile_fingerprint, save_fingerprint
+
+        fingerprint = fingerprint_from_snapshot(raw if isinstance(raw, dict) else {})
+        if fingerprint and is_mobile_fingerprint(fingerprint):
+            save_fingerprint(account, fingerprint)
         return len(normalized)
 
     # ------------------------------------------------------------------ mtop 调用

@@ -22,6 +22,37 @@ def _seed(item_id, price=2000, spec="16+512", score=80):
     return score
 
 
+def test_watch_items_summary_and_clear_endpoint(fresh_db):
+    watch = _watch()
+    _seed("1001")
+    repo.score_upsert("1001", watch.id, ScoreResult(score=80, verdict="值得看"))
+
+    summary = client.get(f"/api/watches/{watch.id}/items/summary")
+    assert summary.status_code == 200
+    assert summary.json() == {"items": 1, "exclusive": 1, "shared": 0}
+
+    deleted = client.delete(f"/api/watches/{watch.id}/items")
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted_items"] == 1
+    assert repo.item_get("1001") is None
+
+
+def test_clear_watch_items_rejects_during_scan(fresh_db):
+    watch = _watch()
+    PIPELINE._running.add(999)
+    try:
+        response = client.delete(f"/api/watches/{watch.id}/items")
+    finally:
+        PIPELINE._running.discard(999)
+    assert response.status_code == 409
+    assert "等这一轮结束" in response.json()["detail"]
+
+
+def test_clear_watch_items_unknown_watch(fresh_db):
+    assert client.get("/api/watches/999/items/summary").status_code == 404
+    assert client.delete("/api/watches/999/items").status_code == 404
+
+
 def test_patch_watch_accepts_fifteen_minute_interval(fresh_db):
     watch = _watch()
     response = client.patch(f"/api/watches/{watch.id}", json={"interval_sec": 900})
@@ -49,6 +80,60 @@ def test_patch_watch_keeps_false_and_clears_prices(fresh_db):
     assert body["min_price"] is None and body["max_price"] is None
     assert body["note"] == ""
     assert body["personal_only"] is False
+
+
+def test_patch_watch_keyword_prunes_unmatched_items(fresh_db):
+    watch = _watch()
+    for item_id, title in {
+        "old": "vivo X200 Pro 16+512 国行",
+        "keep": "vivo X200 Pro 12+256 国行",
+    }.items():
+        repo.item_upsert_card(ItemCard(
+            item_id=item_id, title=title, price=2400, price_display="¥2400",
+            seller_id="s1", seller_nick="小明", area="江苏", want_cnt=3,
+        ))
+        repo.score_upsert(item_id, watch.id, ScoreResult(score=80, verdict="值得看"))
+
+    response = client.patch(f"/api/watches/{watch.id}", json={"keyword": "12+256 国行"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["keyword"] == "12+256 国行"
+    assert body["pruned"] == {
+        "removed": 1, "removed_links": 1, "deleted_items": 1, "kept_shared": 0,
+    }
+    assert repo.score_get("old", watch.id) is None
+    assert repo.score_get("keep", watch.id)["score"] == 80
+    assert repo.item_get("old") is None  # 独占旧商品从商品库删除
+
+
+def test_patch_watch_without_keyword_change_does_not_prune(fresh_db):
+    watch = _watch()
+    repo.item_upsert_card(ItemCard(
+        item_id="1001", title="vivo X200 Pro 16+512 国行", price=2400,
+        price_display="¥2400", seller_id="s1", seller_nick="小明", area="江苏", want_cnt=3,
+    ))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=80, verdict="值得看"))
+
+    response = client.patch(f"/api/watches/{watch.id}", json={"note": "只要个人"})
+    assert response.status_code == 200
+    assert "pruned" not in response.json()
+    assert repo.score_get("1001", watch.id)["score"] == 80
+
+
+def test_patch_watch_ai_criteria(fresh_db):
+    watch = _watch()
+    response = client.patch(f"/api/watches/{watch.id}", json={"ai_criteria": "必须国行"})
+    assert response.status_code == 200
+    assert response.json()["ai_criteria"] == "必须国行"
+
+
+def test_generate_criteria_requires_ai_key(fresh_db, monkeypatch):
+    monkeypatch.setattr("hunter.web.app.llm.enabled", lambda settings: False)
+    response = client.post("/api/watches/generate-criteria", json={
+        "name": "vivo X200 Pro", "keyword": "16+512", "note": "",
+    })
+    assert response.status_code == 400
+    assert "AI 未启用" in response.json()["detail"]
 
 
 def test_health_exposes_prompt_version(fresh_db):

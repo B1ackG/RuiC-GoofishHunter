@@ -19,6 +19,9 @@ class FakeHub:
     async def ensure_login(self, account, keyword=None):
         self.calls += 1
 
+    async def soft_call(self, account, api, data):
+        return None
+
     async def close(self, account=None):
         return None
 
@@ -50,6 +53,9 @@ class FakeAPI:
     async def seller_head(self, seller_id):
         return SellerInfo(seller_id=seller_id, credit_text="卖家信用极好", credit_level=6)
 
+    async def seller_profile(self, seller_id, pages=2):
+        return None
+
     async def detail_probe(self, item_id):
         return await self.detail(item_id), "SUCCESS::调用成功"
 
@@ -58,6 +64,24 @@ def _card(item_id, price):
     return ItemCard(item_id=item_id, title=f"vivo X200 Pro 16+512 {item_id}", price=price,
                     price_display=f"¥{price:.0f}", seller_id="encrypted", seller_nick="个人玩家",
                     area="江苏", want_cnt=2, link=f"https://www.goofish.com/item?id={item_id}")
+
+
+def test_collect_searches_name_plus_attributes(fresh_db):
+    watch = repo.watch_create(Watch(name="vivo X200 Pro", keyword="16+512 国行", pages=1))
+
+    class Recorder(FakeAPI):
+        def __init__(self, cards):
+            super().__init__(cards)
+            self.queries = []
+
+        async def search_page(self, query, page=1):
+            self.queries.append(query)
+            return self.cards if page == 1 else []
+
+    api = Recorder([_card("1001", 2200)])
+    cards = asyncio.run(Pipeline(hub=FakeHub())._collect(api, watch))
+    assert len(cards) == 1
+    assert api.queries[0].keyword == "vivo X200 Pro 16+512 国行"
 
 
 def test_pipeline_end_to_end(fresh_db, monkeypatch):
@@ -381,6 +405,42 @@ def test_manual_adjudicate_passes_market_track_and_competitors(fresh_db, monkeyp
     assert seen["track"]["samples"] == 1
     assert len(seen["competitors"]) == 4
     assert seen["item"]["item_id"] == "1001"
+
+
+def test_manual_adjudicate_passes_watch_criteria_and_seller_profile(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(
+        name="vivo", keyword="vivo x200 pro", interval_sec=300,
+        ai_criteria="必须满足：国行无锁\n一票否决：进水",
+    ))
+    repo.item_upsert_card(_card("1001", 2200))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=82, verdict="强烈推荐"))
+    repo.seller_upsert(SellerInfo(seller_id="encrypted", nick="个人玩家", credit_text="卖家信用极好"))
+
+    class ProfileAPI(FakeAPI):
+        async def seller_profile(self, seller_id, pages=2):
+            return {
+                "listings": [{"title": "同款已售", "price": 2100, "status": "已售"}],
+                "ratings": [{"feedback": "成色相符", "rate": 1, "rate_text": "好评", "role": "评价了卖家"}],
+                "summary": "抽样在售 0 / 已售 1",
+                "seller_rate": "1/1",
+                "buyer_rate": "",
+            }
+
+    seen = {}
+
+    async def fake_adjudicate(**kwargs):
+        seen.update(kwargs)
+        return {"verdict": "watch", "confidence": 0.7}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: ProfileAPI([]))
+    result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_item("1001"))
+    assert result["llm"]["verdict"] == "watch"
+    assert seen["criteria"].startswith("必须满足")
+    assert seen["seller"].profile_summary.startswith("抽样")
+    cached = repo.seller_get("encrypted")
+    assert "同款已售" in (cached.get("profile_json") or "")
 
 
 def test_batch_adjudicate_skips_fresh_and_reviews_stale(fresh_db, monkeypatch):

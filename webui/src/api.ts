@@ -104,6 +104,7 @@ export interface WatchInput {
   use_llm: boolean
   notify: boolean
   note: string
+  ai_criteria: string
 }
 
 export interface Watch extends WatchInput {
@@ -116,6 +117,13 @@ export interface Watch extends WatchInput {
   next_run_at: string | null
   item_count?: number
   last_run?: RunRow | null
+  /** PATCH 改关键词后返回：从本关注移除的旧商品数量 */
+  pruned?: {
+    removed: number
+    removed_links: number
+    deleted_items: number
+    kept_shared: number
+  }
 }
 
 export interface LlmResult {
@@ -363,6 +371,8 @@ export interface PreviewResult {
   minimum: number | null
   maximum: number | null
   filter: string
+  search_text?: string
+  attributes?: string[]
   items: PreviewItem[]
 }
 
@@ -461,12 +471,35 @@ export function deleteWatch(id: number): Promise<void> {
   return send<void>(`/watches/${id}`, 'DELETE')
 }
 
+export function getWatchItemsSummary(
+  id: number,
+): Promise<{ items: number; exclusive: number; shared: number }> {
+  return get<{ items: number; exclusive: number; shared: number }>(`/watches/${id}/items/summary`)
+}
+
+export function clearWatchItems(
+  id: number,
+): Promise<{ deleted_items: number; deleted_links: number; kept_shared: number }> {
+  return send<{ deleted_items: number; deleted_links: number; kept_shared: number }>(
+    `/watches/${id}/items`,
+    'DELETE',
+  )
+}
+
 export function runWatch(id: number): Promise<{ started: boolean }> {
   return send<{ started: boolean }>(`/watches/${id}/run`, 'POST')
 }
 
 export function previewWatch(payload: WatchInput): Promise<PreviewResult> {
   return send<PreviewResult>('/preview', 'POST', payload)
+}
+
+export function generateWatchCriteria(payload: {
+  name: string
+  keyword: string
+  note: string
+}): Promise<{ criteria: string }> {
+  return send<{ criteria: string }>('/watches/generate-criteria', 'POST', payload)
 }
 
 export interface ItemsQuery {
