@@ -51,6 +51,16 @@ def format_alert(item: dict, score: dict, *, base_url: str = "") -> tuple[str, s
         bits = [detail_labels.get(key) for key in ("成色", "拆修和功能", "存储容量") if detail_labels.get(key)]
         if bits:
             lines.append(" · ".join(bits))
+    retail_price = llm.get("retail_price")
+    retail_discount = llm.get("retail_discount_pct")
+    if retail_price and retail_discount is not None:
+        try:
+            if float(retail_discount) >= 0:
+                lines.append(f"一手价 ¥{float(retail_price):,.0f} · 低 {float(retail_discount):.0f}%")
+            else:
+                lines.append(f"一手价 ¥{float(retail_price):,.0f} · 高 {abs(float(retail_discount)):.0f}%")
+        except (TypeError, ValueError):
+            pass
     if reasons:
         lines.append("理由：" + "；".join(reasons[:3]))
     if flags:

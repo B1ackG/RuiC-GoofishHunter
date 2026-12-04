@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from typing import Iterator
@@ -251,6 +253,10 @@ DEFAULT_SETTINGS = {
     "llm_competitor_n": "6",        # prompt 里带几条同规格竞品（1-8）
     "llm_vision_enabled": "1",      # 是否把商品实拍图一起发给多模态模型
     "llm_max_images": "3",          # 每次最多带几张图（0-5）
+    "search_enabled": "1",          # AI 没给出一手价时，是否联网查公开报价
+    "search_provider": "deepseek",  # deepseek | bocha | tavily | serper
+    "search_api_key": "",           # 仅 bocha/tavily/serper 需要；deepseek 复用 llm_api_key
+    "search_max_results": "5",      # 每次搜几条结果（1-8）
     "digest_enabled": "1",
     "min_samples": "4",             # 市场统计最少样本数
     "status_check_budget": "8",     # 每轮最多复核多少条在售状态
@@ -455,6 +461,100 @@ def _migrate(conn: sqlite3.Connection) -> None:
             (PROMPT_VERSION,),
         )
 
+    _backfill_retail_prices(conn)
+
+
+def _backfill_retail_prices(conn: sqlite3.Connection) -> int:
+    """把旧结论里「只写在口径文字里的价格」补成数字字段。
+
+    早期模型有时把「日常售价约199元」写在 retail_price_basis，却把 retail_price
+    留空，商品库因此不显示一手价。这里只跑一次：能从口径里提取到价格就补齐
+    retail_* 字段，并按同一套档位修正 ai_score；提取不到就原样保留。
+    """
+    done = conn.execute(
+        "SELECT 1 FROM settings WHERE key = 'retail_backfill_v1'"
+    ).fetchone()
+    if done:
+        return 0
+
+    # 函数内 import：避免 db 启动时就拖进打分模块
+    from hunter.scoring import retail
+
+    rows = conn.execute(
+        """SELECT s.item_id, s.watch_id, s.llm_json, i.price
+             FROM scores s
+             JOIN items i ON i.item_id = s.item_id
+            WHERE s.llm_json IS NOT NULL AND json_valid(s.llm_json)
+              AND json_extract(s.llm_json, '$.retail_price') IS NULL
+              AND COALESCE(json_extract(s.llm_json, '$.retail_price_basis'), '') <> ''"""
+    ).fetchall()
+
+    changed = 0
+    for row in rows:
+        try:
+            payload = json.loads(row["llm_json"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        info = retail.annotate(payload, row["price"])
+        if info.get("retail_price") is None:
+            continue
+        payload.update(info)
+        base = payload.get("ai_score_base")
+        if base is None:
+            base = payload.get("ai_score")
+            if base is not None:
+                payload["ai_score_base"] = base
+        try:
+            score = int(base) if base is not None else None
+        except (TypeError, ValueError):
+            score = None
+        if score is not None:
+            bonus = info.get("retail_bonus") or 0
+            if bonus:
+                payload["ai_score"] = int(max(0, min(100, score + bonus)))
+        conn.execute(
+            """UPDATE scores
+                  SET llm_json = ?, llm_ai_score = COALESCE(?, llm_ai_score)
+                WHERE item_id = ? AND watch_id = ?""",
+            (json.dumps(payload, ensure_ascii=False), payload.get("ai_score"),
+             row["item_id"], row["watch_id"]),
+        )
+        changed += 1
+
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('retail_backfill_v1', '1')"
+    )
+    return changed
+
+
+def _migrate_search_provider(conn: sqlite3.Connection) -> None:
+    """联网查价默认改用 DeepSeek 官方搜索：旧库从没配过搜索 Key 的，切到 deepseek。
+
+    只跑一次：用户以后显式选回博查/Tavily/Serper 时，不会被每次启动改掉。
+    """
+    done = conn.execute(
+        "SELECT 1 FROM settings WHERE key = 'search_provider_migrated_v1'"
+    ).fetchone()
+    if done:
+        return
+    key_row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'search_api_key'"
+    ).fetchone()
+    has_search_key = bool(key_row and key_row["value"]) or bool(
+        os.getenv("HUNTER_SEARCH_API_KEY")
+    )
+    if not has_search_key:
+        conn.execute(
+            "UPDATE settings SET value = 'deepseek' WHERE key = 'search_provider' "
+            "AND value IN ('bocha', 'tavily', 'serper')"
+        )
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) "
+        "VALUES ('search_provider_migrated_v1', '1')"
+    )
+
 
 def init_db() -> None:
     with db() as conn:
@@ -464,3 +564,4 @@ def init_db() -> None:
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value)
             )
+        _migrate_search_provider(conn)

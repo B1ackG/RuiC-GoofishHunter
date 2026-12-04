@@ -605,14 +605,18 @@ async def get_settings():
     values.pop("llm_api_key", None)
     has_tg = bool(values.get("telegram_token"))
     values.pop("telegram_token", None)
-    return {**values, "has_llm_key": has_key, "has_telegram_token": has_tg}
+    has_search = bool(values.get("search_api_key"))
+    values.pop("search_api_key", None)
+    return {**values, "has_llm_key": has_key, "has_telegram_token": has_tg,
+            "has_search_key": has_search}
 
 
 @app.put("/api/settings")
 async def put_settings(payload: SettingsIn):
     values = {k: v for k, v in payload.values.items() if v is not None}
-    if "llm_api_key" in values and values["llm_api_key"] in {"", "••••••"}:
-        values.pop("llm_api_key")
+    for key in ("llm_api_key", "telegram_token", "search_api_key"):
+        if key in values and values[key] in {"", "••••••"}:
+            values.pop(key)
     repo.settings_set(values)
     return {"ok": True}
 

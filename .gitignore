@@ -21,5 +21,7 @@ xianyu_state.json
 hunter.db*
 logs/
 
-# Added by Assistant staging review
+# Added by Assistant staging review：临时笔记不入库，项目文档照常入库
 *.md
+!README.md
+!docs/*.md

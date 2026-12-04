@@ -32,6 +32,7 @@ import ItemCard from '../components/ItemCard.vue'
 import ItemDrawer from '../components/ItemDrawer.vue'
 import MedianBar from '../components/MedianBar.vue'
 import PageHeader from '../components/PageHeader.vue'
+import RetailLine from '../components/RetailLine.vue'
 import ScoreMark from '../components/ScoreMark.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
@@ -547,7 +548,7 @@ onBeforeUnmount(() => {
               <tr class="border-b border-line text-left">
                 <th class="px-4 py-2.5"><span class="label-xs">图</span></th>
                 <th class="px-3 py-2.5"><span class="label-xs">商品 / 标签</span></th>
-                <th class="px-3 py-2.5"><span class="label-xs">价格 / 相对下四分位</span></th>
+                <th class="px-3 py-2.5"><span class="label-xs">价格 / 行情 / 一手价</span></th>
                 <th class="px-1 py-2.5 text-center"><span class="label-xs">分数</span></th>
                 <th class="px-3 py-2.5"><span class="label-xs">风险旗标</span></th>
                 <th class="px-4 py-2.5 text-right"><span class="label-xs">反馈</span></th>
@@ -618,6 +619,7 @@ onBeforeUnmount(() => {
                   <div class="mt-1.5">
                     <MedianBar :price="row.price" :median="dealRef(row.market_p25, row.market_median)" />
                   </div>
+                  <RetailLine :item="row" compact class="mt-1" />
                 </td>
 
                 <td class="px-1 py-3 text-center align-middle">

@@ -706,3 +706,87 @@ def test_notify_gate_can_be_disabled(fresh_db, monkeypatch):
     monkeypatch.setattr("hunter.pipeline.send", fake_send)
     sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
     assert len(sent) == 1 and len(calls) == 1
+
+
+def test_web_price_fallback_fills_missing_retail(monkeypatch):
+    from hunter.scoring import llm, websearch
+
+    pipeline = Pipeline(hub=FakeHub())
+    payload = {
+        "verdict": "buy", "ai_score": 70,
+        "product_model": "狼途 GK65", "product_model_confidence": 0.85,
+        "retail_price": None, "retail_confidence": 0.2,
+    }
+
+    async def fake_search(query, settings, **kwargs):
+        assert "狼途 GK65" in query
+        return [{"title": "狼途 GK65", "url": "https://item.jd.com/1",
+                 "snippet": "京东自营 99.9 元"}]
+
+    async def fake_extract(**kwargs):
+        return {"retail_price": 99.9, "retail_price_basis": "京东自营 ¥99.9",
+                "retail_confidence": 0.8, "source_url": "https://item.jd.com/1"}
+
+    monkeypatch.setattr(websearch, "enabled", lambda settings: True)
+    monkeypatch.setattr(websearch, "search", fake_search)
+    monkeypatch.setattr(llm, "extract_retail_price", fake_extract)
+    messages = []
+    monkeypatch.setattr(
+        "hunter.pipeline.BUS.emit",
+        lambda level, message, **fields: messages.append(message),
+    )
+
+    result = asyncio.run(pipeline._web_price_fallback(
+        payload, {"item_id": "1", "title": "狼途 GK65 三模键盘", "price": 55}, {},
+    ))
+    assert result["retail_price"] == 99.9
+    assert result["retail_discount_pct"] == 44.9
+    assert result["retail_bonus"] == 0
+    assert result["retail_used"] is True
+    assert result["retail_price_source"] == "web"
+    assert result["retail_price_url"] == "https://item.jd.com/1"
+    assert result["ai_score_base"] == 70
+    assert result["ai_score"] == 70
+    assert messages and "联网查价" in messages[0]
+
+
+def test_web_price_fallback_keeps_payload_when_search_fails(monkeypatch):
+    from hunter.scoring import websearch
+
+    pipeline = Pipeline(hub=FakeHub())
+    payload = {"verdict": "buy", "ai_score": 70, "product_model": "狼途 GK65",
+               "product_model_confidence": 0.85, "retail_price": None}
+
+    async def boom(query, settings, **kwargs):
+        raise RuntimeError("search down")
+
+    monkeypatch.setattr(websearch, "enabled", lambda settings: True)
+    monkeypatch.setattr(websearch, "search", boom)
+
+    result = asyncio.run(pipeline._web_price_fallback(
+        payload, {"item_id": "1", "title": "狼途 GK65", "price": 55}, {},
+    ))
+    assert result["retail_price"] is None
+    assert result["ai_score"] == 70
+
+
+def test_web_price_fallback_skips_accessory(monkeypatch):
+    from hunter.scoring import websearch
+
+    pipeline = Pipeline(hub=FakeHub())
+    payload = {"verdict": "buy", "ai_score": 70, "product_model": "iPhone 15 保护壳",
+               "product_model_confidence": 0.9, "retail_price": None}
+    called = {"n": 0}
+
+    async def fake_search(query, settings, **kwargs):
+        called["n"] += 1
+        return []
+
+    monkeypatch.setattr(websearch, "enabled", lambda settings: True)
+    monkeypatch.setattr(websearch, "search", fake_search)
+
+    result = asyncio.run(pipeline._web_price_fallback(
+        payload, {"item_id": "1", "title": "iPhone 15 保护壳 全新", "price": 20}, {},
+    ))
+    assert result["retail_price"] is None
+    assert called["n"] == 0

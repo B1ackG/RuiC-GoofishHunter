@@ -16,6 +16,7 @@ import {
 } from '../lib/format'
 import Icon from './Icon.vue'
 import MedianBar from './MedianBar.vue'
+import RetailLine from './RetailLine.vue'
 import ScoreMark from './ScoreMark.vue'
 import Thumb from './Thumb.vue'
 
@@ -125,6 +126,7 @@ function feedbackClass(value: string): string {
             {{ fmtMoney(item.price) }}
           </p>
           <p class="mt-1 text-[10.5px] text-muted">{{ relativeText(item.price, dealRef(item.market_p25, item.market_median)) }}</p>
+          <RetailLine :item="item" class="mt-1" />
         </div>
         <div class="shrink-0 text-right">
           <p class="text-[9.5px] text-muted">中位</p>

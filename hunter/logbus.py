@@ -27,7 +27,17 @@ class LogBus:
         }
         self._events.append(event)
         if os.getenv("HUNTER_QUIET", "") != "1":
-            print(f"[{event['ts']}] {level.upper():<5} {message}")
+            line = f"[{event['ts']}] {level.upper():<5} {message}"
+            try:
+                print(line)
+            except UnicodeEncodeError:
+                # Windows 控制台常是 GBK，¥ 等字符编码不了；日志文件仍保留原文
+                try:
+                    print(line.encode("gbk", "replace").decode("gbk"))
+                except Exception:  # noqa: BLE001 - 控制台输出失败不影响主流程
+                    pass
+            except OSError:
+                pass
         for queue in list(self._subscribers):
             try:
                 queue.put_nowait(event)

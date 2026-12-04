@@ -699,6 +699,61 @@ def test_pending_llm_picks_stale_rows(fresh_db):
     assert [row["item_id"] for row in pending] == ["1001"]
 
 
+def test_migration_backfills_retail_price_from_basis(fresh_db):
+    """旧结论把价格只写在口径文字里：迁移后商品库能直接显示一手价。"""
+    from hunter.db import init_db
+
+    watch = _watch()
+    repo.item_upsert_card(_card("1001", price=55.0, title="狼蛛 S99 键盘"))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=79, verdict="值得看"))
+    repo.score_set_llm("1001", watch.id, {
+        "verdict": "buy", "confidence": 0.8, "ai_score": 79,
+        "product_model": "狼蛛 S99 三模硅胶键盘",
+        "product_model_confidence": 0.95, "product_year": 2024,
+        "retail_price": None,
+        "retail_price_basis": "主流电商价（日常售价约199元）",
+        "retail_confidence": 0.7,
+        "prompt_version": "hunter-adj-5",
+    })
+    with repo.db() as conn:
+        # fresh_db 已经跑过一次初始化；删掉标记，模拟升级到本版本后的首次启动
+        conn.execute("DELETE FROM settings WHERE key = 'retail_backfill_v1'")
+    init_db()
+
+    row = repo.score_get("1001", watch.id)
+    assert row["llm"]["retail_price"] == 199
+    assert row["llm"]["retail_price_source"] == "basis"
+    assert row["llm"]["retail_discount_pct"] == 72.4
+    assert row["llm"]["retail_bonus"] == 6
+    assert row["llm_ai_score"] == 85
+
+
+def test_legacy_search_provider_switches_to_deepseek(fresh_db, monkeypatch):
+    """旧库默认博查但没配搜索 Key：升级后自动切到 DeepSeek 官方搜索。"""
+    from hunter.db import init_db
+
+    monkeypatch.delenv("HUNTER_SEARCH_API_KEY", raising=False)
+
+    repo.settings_set({"search_provider": "bocha", "search_api_key": ""})
+    with repo.db() as conn:
+        conn.execute("DELETE FROM settings WHERE key = 'search_provider_migrated_v1'")
+    init_db()
+    assert repo.settings_all()["search_provider"] == "deepseek"
+
+    repo.settings_set({"search_provider": "bocha", "search_api_key": "bocha-key"})
+    with repo.db() as conn:
+        conn.execute("DELETE FROM settings WHERE key = 'search_provider_migrated_v1'")
+    init_db()
+    assert repo.settings_all()["search_provider"] == "bocha"
+
+    repo.settings_set({"search_provider": "bocha", "search_api_key": ""})
+    with repo.db() as conn:
+        conn.execute("DELETE FROM settings WHERE key = 'search_provider_migrated_v1'")
+    monkeypatch.setenv("HUNTER_SEARCH_API_KEY", "env-key")
+    init_db()
+    assert repo.settings_all()["search_provider"] == "bocha"
+
+
 def test_migration_backfills_llm_columns_and_expires_old_prompt(fresh_db):
     import json
 

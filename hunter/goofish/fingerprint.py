@@ -12,6 +12,18 @@ from typing import Any, Optional
 
 from hunter.config import PATHS
 
+# 视口/DPR 的合理区间。抓到的值一旦离谱（实测出现过 565410×1255134，可能是页面
+# 缩放把 CSS 像素放大了上千倍），下一次冷启动会把这个尺寸直接塞给 Edge 当窗口大小，
+# 浏览器建窗口时当场退出，Playwright 随后只报 TargetClosedError（看不出真因）。
+MIN_VIEWPORT_WIDTH = 240
+MAX_VIEWPORT_WIDTH = 4000
+MIN_VIEWPORT_HEIGHT = 320
+MAX_VIEWPORT_HEIGHT = 4000
+MIN_DEVICE_SCALE_FACTOR = 0.5
+MAX_DEVICE_SCALE_FACTOR = 5.0
+DEFAULT_VIEWPORT = {"width": 412, "height": 915}
+DEFAULT_DEVICE_SCALE_FACTOR = 1.0
+
 CAPTURE_JS = """() => ({
     user_agent: navigator.userAgent,
     language: navigator.language,
@@ -57,6 +69,29 @@ def _as_float(value: Any, default: float) -> float:
     return number if number > 0 else default
 
 
+def sane_viewport(
+    width: Any, height: Any, default: Optional[dict] = None
+) -> dict:
+    """把视口夹回可用区间：越界就整对退回默认值，绝不把离谱尺寸传给浏览器。"""
+    fallback = default or DEFAULT_VIEWPORT
+    dw = _as_int(fallback.get("width"), DEFAULT_VIEWPORT["width"])
+    dh = _as_int(fallback.get("height"), DEFAULT_VIEWPORT["height"])
+    w = _as_int(width, dw)
+    h = _as_int(height, dh)
+    if not MIN_VIEWPORT_WIDTH <= w <= MAX_VIEWPORT_WIDTH:
+        w = dw
+    if not MIN_VIEWPORT_HEIGHT <= h <= MAX_VIEWPORT_HEIGHT:
+        h = dh
+    return {"width": w, "height": h}
+
+
+def sane_device_scale_factor(value: Any) -> float:
+    dpr = _as_float(value, DEFAULT_DEVICE_SCALE_FACTOR)
+    if not MIN_DEVICE_SCALE_FACTOR <= dpr <= MAX_DEVICE_SCALE_FACTOR:
+        return DEFAULT_DEVICE_SCALE_FACTOR
+    return dpr
+
+
 def normalize_fingerprint(raw: Optional[dict]) -> Optional[dict]:
     if not isinstance(raw, dict):
         return None
@@ -74,13 +109,10 @@ def normalize_fingerprint(raw: Optional[dict]) -> Optional[dict]:
         "language": language,
         "languages": languages or [language],
         "max_touch_points": _as_int(raw.get("max_touch_points") or raw.get("maxTouchPoints"), 0),
-        "device_scale_factor": _as_float(
-            raw.get("device_scale_factor") or raw.get("devicePixelRatio"), 1.0
+        "device_scale_factor": sane_device_scale_factor(
+            raw.get("device_scale_factor") or raw.get("devicePixelRatio")
         ),
-        "viewport": {
-            "width": _as_int(viewport.get("width"), 412),
-            "height": _as_int(viewport.get("height"), 915),
-        },
+        "viewport": sane_viewport(viewport.get("width"), viewport.get("height")),
         "timezone_id": str(raw.get("timezone_id") or raw.get("timeZone") or "Asia/Shanghai"),
         "is_mobile": bool(raw.get("is_mobile")) or is_mobile_ua(str(ua)),
         "captured_at": raw.get("captured_at") or datetime.now().isoformat(timespec="seconds"),
@@ -150,10 +182,13 @@ def apply_to_options(options: dict, fingerprint: Optional[dict], *, mobile: bool
     if ua:
         out["user_agent"] = ua
     viewport = fingerprint.get("viewport") if isinstance(fingerprint.get("viewport"), dict) else {}
-    width = _as_int(viewport.get("width"), 0)
-    height = _as_int(viewport.get("height"), 0)
-    if width and height:
-        out["viewport"] = {"width": width, "height": height}
+    if viewport:
+        # 老版本存下来的坏指纹也要兜住：这里再过一次区间检查
+        out["viewport"] = sane_viewport(
+            viewport.get("width"),
+            viewport.get("height"),
+            default=out.get("viewport") if isinstance(out.get("viewport"), dict) else None,
+        )
     locale = str(fingerprint.get("language") or "")
     if locale:
         out["locale"] = locale
@@ -162,7 +197,7 @@ def apply_to_options(options: dict, fingerprint: Optional[dict], *, mobile: bool
         out["timezone_id"] = timezone_id
     dpr = fingerprint.get("device_scale_factor")
     if dpr:
-        out["device_scale_factor"] = float(dpr)
+        out["device_scale_factor"] = sane_device_scale_factor(dpr)
     if locale:
         headers = dict(out.get("extra_http_headers") or {})
         headers["Accept-Language"] = f"{locale},{locale.split('-')[0]};q=0.9,en;q=0.8"

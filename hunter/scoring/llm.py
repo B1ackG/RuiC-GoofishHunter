@@ -2,7 +2,8 @@
 
 喂给模型的不是「标题 + 描述」两行字，而是商品事实、卖家画像、市场口径、
 同规格竞品明细、价格轨迹、热度和规则分；输出除结论外还有 0-100 的 ai_score，
-用于商品库的「AI 优先」排序。
+用于商品库的「AI 优先」排序。模型还要先认出型号，再给同配置的全新一手价，
+服务端据此复算折扣率，并按一个很小的档位修正 AI 分（见 scoring/retail.py）。
 
 打开「自动复核」后才会每轮挑头部候选批量跑。输出强制 JSON、字段强校验；
 AI 是加分项，不是单点故障。
@@ -19,8 +20,10 @@ from typing import Any, Optional
 import httpx
 
 from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo
+from hunter.scoring import retail, websearch
 
-PROMPT_VERSION = "hunter-adj-4"
+# v5：一手价字段与折扣修正。之后只调整措辞和口径兜底，旧结论仍兼容，不再升版本。
+PROMPT_VERSION = "hunter-adj-5"
 MIN_SCORE = 60
 MAX_TOKENS = 2600
 LLM_TIMEOUT = 75
@@ -35,6 +38,15 @@ SYSTEM = """你是二手数码的老买家兼议价顾问。你的任务不是�
 这个价格 + 这条描述 + 这个卖家，值不值得去聊、该出多少钱、有什么一票否决的硬伤。
 如果用户随消息附了商品实拍图，必须核对图片与文字是否一致（外观、接口、屏幕、拆修痕迹）；
 图片看不清或没有图就直说，不要编造型号、成色或瑕疵。
+先认机器再估价：从标题、描述和实拍图（包装盒、机身标识、设置页）确认品牌 + 系列 + 代数 + 存储配置，
+再给出这个配置在官方渠道/主流电商的全新整机参考价（一手价，人民币）。
+认不出型号、拿不准配置或不知道当前一手价，就把 product_model / retail_price 填 null，不要猜；
+卖家填的「原价」不可信，二手竞品价、配件价也不能当一手价。
+如果口径里写了价格，retail_price 必须填同一个数字；约数也填数字（在口径里注明「约」），
+不要只在文字里写价、把数字字段留空。
+一手价用于判断「现价比全新低多少」：折扣率由系统单独折算成 AI 分修正，你在 ai_score 里不要重复加减；
+判定结论可以参考它，但老机型折得深是正常折旧，新机型接近一手价才说明不划算。
+ai_score 仍以成色、风险、卖家和市场行情为主。
 如果附了卖家回复，要判断对方是否正面回答了问题、有没有前后矛盾，并据此更新结论。
 如果【本关注标准】不是「没有单独标准」，必须优先遵守其中的必须满足和一票否决。
 判定口径：
@@ -48,6 +60,12 @@ USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
   "verdict": "buy | watch | skip",
   "confidence": 0.0-1.0,
   "ai_score": 0-100,
+  "product_model": "品牌+系列+代数+存储配置；认不出填 null",
+  "product_model_confidence": 0.0-1.0,
+  "product_year": 发布年份整数或 null,
+  "retail_price": 同配置全新整机一手价（元，整数；约数也填）或 null,
+  "retail_price_basis": "一手价口径：官方首发价 / 当前官方价 / 主流电商价 / 估算",
+  "retail_confidence": 0.0-1.0,
   "condition": "你对实际成色的一句话判断",
   "image_findings": ["从实拍图里看到的疑点或与描述不一致的地方；没图/没发现给空数组"],
   "reply_analysis": "卖家回复是否可信、有没有回避问题（一句话）；没有回复就给空字符串",
@@ -59,9 +77,15 @@ USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
 
 【商品】
 标题：{title}
-标价：¥{price}｜原价：{original_price}｜运费：{transport_fee}｜地区：{area}
+标价：¥{price}｜原价（卖家填，不可信）：{original_price}｜运费：{transport_fee}｜地区：{area}
 规格：{spec}｜成色：{condition_label}｜拆修：{repair_label}｜版本：{version_label}
 发布：{publish_text}
+
+【一手价】
+先认型号，再给同配置全新整机价；认不出就填 null，别拿卖家填的原价或二手竞品价顶替。
+价格必须填进 retail_price；口径里写了价，数字字段就不能是 null。
+折扣率 =（一手价 − 标价）/ 一手价，只作旁证：老机型折得深正常，新机型接近一手价要警惕；
+AI 分的折扣修正由系统另算，不要在 ai_score 里重复加减。
 
 【卖家】
 {seller_block}
@@ -110,7 +134,7 @@ def enabled(settings: dict[str, str]) -> bool:
 
 
 def is_official_deepseek(base_url: str) -> bool:
-    return "deepseek.com" in (base_url or "").lower()
+    return websearch.is_official_deepseek(base_url)
 
 
 def _message_text(payload: dict) -> str:
@@ -338,7 +362,9 @@ def _score_block(result: ScoreResult) -> str:
     reasons = _as_json(result.reasons, [])
     flags = _as_json(result.flags, [])
     if isinstance(breakdown, dict) and breakdown:
-        top = sorted(breakdown.items(), key=lambda pair: abs(float(pair[1])), reverse=True)[:4]
+        # 「封顶」是汇总项，别挤掉真正的维度；封顶原因已经在 reasons 里
+        dims = [(label, value) for label, value in breakdown.items() if label != "封顶"]
+        top = sorted(dims, key=lambda pair: abs(float(pair[1])), reverse=True)[:4]
         parts.append("构成：" + "、".join(f"{label} {value:+.1f}" for label, value in top))
     if isinstance(reasons, list) and reasons:
         parts.append("依据：" + "；".join(str(reason) for reason in reasons[:6]))
@@ -558,7 +584,8 @@ def _clamp(value: Any, low: float, high: float, cast=float) -> Optional[float]:
     return max(low, min(high, number))
 
 
-def normalize_payload(parsed: dict, *, model: str) -> dict:
+def normalize_payload(parsed: dict, *, model: str,
+                      price: Optional[float] = None) -> dict:
     """把模型的自由输出收敛成前端和决策层能直接用的结构。"""
     payload = dict(parsed)
     raw_verdict = str(payload.get("verdict") or "").strip()
@@ -585,6 +612,17 @@ def normalize_payload(parsed: dict, *, model: str) -> dict:
     for key in _TEXT_FIELDS:
         if payload.get(key) is not None:
             payload[key] = str(payload[key]).strip()[:300]
+
+    # 一手价与折扣：折扣率由服务端按现价重算，模型只负责认型号和给价。
+    retail_info = retail.annotate(payload, price)
+    payload.update(retail_info)
+    base_score = payload.get("ai_score")
+    if base_score is not None:
+        payload["ai_score_base"] = base_score
+        bonus = retail_info.get("retail_bonus") or 0
+        if bonus:
+            payload["ai_score"] = int(max(0, min(100, base_score + bonus)))
+
     payload["prompt_version"] = PROMPT_VERSION
     payload["model"] = model
     return payload
@@ -661,7 +699,10 @@ async def adjudicate(
                 "images_used": sent_images,
                 "raw": content[:300],
             }
-        normalized = normalize_payload(parsed, model=model)
+        normalized = normalize_payload(
+            parsed, model=model,
+            price=price if price is not None else (item or {}).get("price"),
+        )
         normalized["images_used"] = sent_images
         if vision_fallback:
             normalized["vision_fallback"] = True
@@ -676,6 +717,79 @@ async def adjudicate(
         }
     except Exception as exc:  # noqa: BLE001 - AI 失败不应该打断采集
         return {"error": f"{type(exc).__name__}: {exc}", "prompt_version": PROMPT_VERSION, "model": model}
+
+
+PRICE_SYSTEM = """你是比价助手。只根据给出的搜索结果，判断某型号的全新一手价（人民币）。
+只采用明确指向该型号/同系列的整机全新价格；配件、二手、其他型号、套装加价都不要。
+只认人民币、中国大陆渠道；优先当前到手价/日常售价，不要用首发价、历史最低价或二手价。
+优先采信京东自营、天猫官方店、品牌官网；多个来源取最常见或中位数，并在口径里写明。
+搜索结果里没有可靠价格就填 null，不要猜。只输出 JSON，不要解释。"""
+
+PRICE_TEMPLATE = """型号：{model}
+商品标题：{title}
+当前标价：¥{price}（只作上下文，不要把它当成一手价）
+
+搜索结果：
+{results}
+
+只输出严格 JSON：
+{{
+  "retail_price": 数字或 null,
+  "retail_price_basis": "来源与口径，例如：京东自营 ¥99.9（2026-12 公开报价）",
+  "retail_confidence": 0.0-1.0,
+  "source_url": "最可靠结果的链接，没有就空字符串"
+}}"""
+
+
+async def extract_retail_price(*, model_name: str, results: list[dict],
+                               settings: dict[str, str], title: str = "",
+                               price: Optional[float] = None) -> Optional[dict[str, Any]]:
+    """从搜索结果里提取该型号的全新一手价；只返回通过基本校验的价格。"""
+    if not enabled(settings) or not results or not model_name.strip():
+        return None
+    base_url = (settings.get("llm_base_url") or "https://api.deepseek.com").rstrip("/")
+    model = settings.get("llm_model") or "deepseek-flash"
+    prompt = PRICE_TEMPLATE.format(
+        model=model_name.strip()[:120],
+        title=(title or "").strip()[:120] or "未知",
+        price=_money(price) if price else "未知",
+        results=websearch.format_results(results),
+    )
+    body: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": 600,
+        "messages": [
+            {"role": "system", "content": PRICE_SYSTEM},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if is_official_deepseek(base_url):
+        body["thinking"] = {"type": "disabled"}
+        body["response_format"] = {"type": "json_object"}
+    headers = {
+        "Authorization": f"Bearer {_api_key(settings)}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+        payload = await _post(client, f"{base_url}/chat/completions", body, headers)
+    parsed = parse_json(_message_text(payload))
+    if not parsed:
+        return None
+    value = retail.coerce_price(parsed.get("retail_price"))
+    if value is None or not (retail.MIN_RETAIL_PRICE <= value <= retail.MAX_RETAIL_PRICE):
+        return None
+    confidence = retail.coerce_confidence(parsed.get("retail_confidence"))
+    basis = re.sub(r"\s+", " ", str(parsed.get("retail_price_basis") or "")).strip()[:160]
+    source_url = str(parsed.get("source_url") or "").strip()[:300]
+    if not source_url.startswith(("http://", "https://")):
+        source_url = ""
+    return {
+        "retail_price": round(value, 2),
+        "retail_price_basis": basis or "联网查价（公开报价）",
+        "retail_confidence": confidence,
+        "source_url": source_url,
+    }
 
 
 async def generate_criteria(*, name: str, keyword: str = "", note: str = "",

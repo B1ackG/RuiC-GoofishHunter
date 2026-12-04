@@ -20,6 +20,7 @@ import {
   fmtMoney,
   fmtNumber,
   fmtRatio,
+  fmtRetail,
   fmtStamp,
   fmtYears,
   scoreTone,
@@ -107,14 +108,20 @@ const itemLink = computed(() =>
   item.value?.link || (item.value ? `https://www.goofish.com/item?id=${item.value.item_id}` : ''),
 )
 
-const breakdownOrder = ['价格', '成色', '卖家', '新鲜度', '竞争', '加分项', '风险', '匹配']
+// 顺序与后端 BREAKDOWN_ORDER 一致；「整机」是旧数据里的键名，统一显示成「非整机」
+const breakdownOrder = ['价格', '成色', '卖家', '新鲜度', '竞争', '加分项', '风险', '匹配', '整机', '非整机', '封顶']
 const breakdownRows = computed(() =>
   breakdownOrder.flatMap((key) => {
     const value = breakdown.value[key]
-    return typeof value === 'number' ? [{ label: key, value }] : []
+    const label = key === '整机' ? '非整机' : key
+    return typeof value === 'number' ? [{ label, value }] : []
   }),
 )
-const maxBreakdown = computed(() => Math.max(1, ...breakdownRows.value.map((row) => Math.abs(row.value))))
+// 封顶是汇总项，不参与条形图缩放，否则其它维度会被压成一条线
+const maxBreakdown = computed(() => Math.max(
+  1,
+  ...breakdownRows.value.filter((row) => row.label !== '封顶').map((row) => Math.abs(row.value)),
+))
 
 const snapshotPoints = computed<ChartPoint[]>(() =>
   [...snapshots.value]
@@ -133,6 +140,42 @@ const aiConflictText = computed(() => {
   return ''
 })
 const aiScore = computed(() => bestScore.value?.llm_ai_score ?? llm.value?.ai_score ?? null)
+const retailInfo = computed(() => {
+  const data = llm.value
+  if (!data) return null
+  const model = (data.product_model ?? '').trim()
+  const price = data.retail_price ?? null
+  if (!model && price === null) return null
+  // 折扣按当前标价复算，价格降过也不会拿旧结论里的折扣
+  const current = item.value?.price ?? null
+  const discount = price !== null && current !== null && current > 0
+    ? Math.round(((price - current) / price) * 1000) / 10
+    : (data.retail_discount_pct ?? null)
+  return {
+    model: model || '型号未识别',
+    price,
+    year: data.product_year ?? null,
+    basis: (data.retail_price_basis ?? '').trim() || (price !== null ? 'AI 估算' : ''),
+    source: (data.retail_price_source ?? 'field').trim() || 'field',
+    url: (data.retail_price_url ?? '').trim(),
+    modelConfidence: data.product_model_confidence ?? null,
+    confidence: data.retail_confidence ?? null,
+    discount,
+    bonus: data.retail_bonus ?? 0,
+    note: (data.retail_note ?? '').trim() || (price === null ? '这次没给出一手价' : ''),
+  }
+})
+const retailDiscountText = computed(() => {
+  const value = retailInfo.value?.discount
+  if (value === null || value === undefined) return ''
+  return value >= 0 ? `比一手价低 ${value.toFixed(1)}%` : `高于一手价 ${Math.abs(value).toFixed(1)}%`
+})
+const aiScoreTitle = computed(() => {
+  const base = llm.value?.ai_score_base
+  const bonus = llm.value?.retail_bonus ?? 0
+  if (base === null || base === undefined || !bonus) return ''
+  return `AI 基础分 ${base}，一手折扣修正 ${bonus > 0 ? '+' : ''}${bonus}`
+})
 const discountLabel = computed(() => {
   const value = discount.value
   if (value === null || value === undefined) return ''
@@ -528,7 +571,7 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
         <div class="flex items-start justify-between gap-4">
           <div>
             <h3 class="text-[14.5px] font-semibold tracking-[-0.01em] text-ink">评分构成</h3>
-            <p class="mt-1 text-[11px] text-ink-2">规则分：低于下四分位 + 成色 + 卖家可信度 - 风险</p>
+            <p class="mt-1 text-[11px] text-ink-2">价格 + 成色 + 卖家 + 新鲜度 + 竞争 + 加分 - 风险 - 匹配，最后统一封顶</p>
           </div>
           <ScoreMark :score="score" :verdict="verdict" size="lg" stack />
         </div>
@@ -601,7 +644,11 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
             >
               {{ aiVerdict.label }}
             </span>
-            <span v-if="aiScore !== null" class="num rounded-full border border-line px-2 py-[2px] text-[10px] leading-none text-ink-2">
+            <span
+              v-if="aiScore !== null"
+              class="num rounded-full border border-line px-2 py-[2px] text-[10px] leading-none text-ink-2"
+              :title="aiScoreTitle || 'AI 综合分，用于「AI 优先」排序'"
+            >
               AI {{ aiScore }}
             </span>
             <span
@@ -637,6 +684,54 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
           <p v-if="llm?.condition" class="mt-1 text-[11.5px] leading-relaxed text-ink-2">
             成色判断：{{ llm?.condition }}
           </p>
+
+          <div v-if="retailInfo" class="mt-3 rounded-[10px] border border-line bg-paper px-3 py-2.5">
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <p class="text-[10.5px] tracking-[0.08em] text-muted">型号 / 一手价</p>
+                <span
+                  v-if="retailInfo.source === 'web'"
+                  class="rounded-full border border-line px-1.5 py-[1px] text-[9px] leading-none text-ink-2"
+                >
+                  联网查价
+                </span>
+              </div>
+              <span
+                v-if="retailInfo.bonus"
+                class="num rounded-full border px-2 py-[2px] text-[10px] leading-none"
+                :class="retailInfo.bonus > 0 ? 'border-jade/50 text-jade' : 'border-red/50 text-red'"
+                :title="`一手折扣对 AI 分的修正（上限 ±6）`"
+              >
+                折扣修正 {{ retailInfo.bonus > 0 ? '+' : '' }}{{ retailInfo.bonus }}
+              </span>
+            </div>
+            <p class="mt-1 text-[12.5px] leading-relaxed text-ink">
+              {{ retailInfo.model }}
+              <span v-if="retailInfo.year" class="text-muted"> · {{ retailInfo.year }} 年</span>
+            </p>
+            <p v-if="retailInfo.price !== null" class="mt-0.5 text-[11.5px] leading-relaxed text-ink-2">
+              一手价 {{ fmtRetail(retailInfo.price) }}
+              <template v-if="retailInfo.discount !== null">
+                · 现价 {{ fmtMoney(item?.price) }} · {{ retailDiscountText }}
+              </template>
+            </p>
+            <p
+              v-if="retailInfo.basis || retailInfo.confidence || retailInfo.note"
+              class="mt-0.5 text-[10.5px] leading-relaxed text-muted"
+            >
+              {{ retailInfo.basis }}
+              <template v-if="retailInfo.modelConfidence"> · 型号置信度 {{ Math.round(retailInfo.modelConfidence * 100) }}%</template>
+              <template v-if="retailInfo.confidence"> · 价格置信度 {{ Math.round(retailInfo.confidence * 100) }}%</template>
+              <template v-if="retailInfo.note"> · {{ retailInfo.note }}</template>
+              <a
+                v-if="retailInfo.url"
+                :href="retailInfo.url"
+                target="_blank"
+                rel="noreferrer"
+                class="ml-1 underline decoration-line underline-offset-2 hover:text-ink"
+              >查看来源</a>
+            </p>
+          </div>
 
           <div
             v-if="llm?.image_findings?.length"

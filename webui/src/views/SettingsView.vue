@@ -42,6 +42,7 @@ const form = reactive<Record<string, string>>({})
 const channels = ref<string[]>([])
 const hasLlmKey = ref(false)
 const hasTelegramToken = ref(false)
+const hasSearchKey = ref(false)
 
 const loginPhase = reactive<Record<string, { phase: 'idle' | 'waiting' | 'ok' | 'error'; message: string }>>({})
 const newAccountName = ref('default')
@@ -76,6 +77,9 @@ const defaults: Record<string, string> = {
   llm_competitor_n: '6',
   llm_vision_enabled: '1',
   llm_max_images: '3',
+  search_enabled: '1',
+  search_provider: 'deepseek',
+  search_max_results: '5',
   contact_enabled: '0',
   llm_base_url: 'https://api.deepseek.com',
   llm_model: 'deepseek-flash',
@@ -97,8 +101,10 @@ watch(
       .filter(Boolean)
     hasLlmKey.value = value.has_llm_key === true
     hasTelegramToken.value = value.has_telegram_token === true
+    hasSearchKey.value = value.has_search_key === true
     form.llm_api_key = ''
     form.telegram_token = ''
+    form.search_api_key = ''
   },
   { immediate: true },
 )
@@ -131,6 +137,19 @@ const channelDefs = [
   { value: 'webhook', label: 'Webhook', hint: '自定义地址，POST 一条消息' },
 ]
 
+const providerOptions = [
+  { value: 'deepseek', label: 'DeepSeek 官方搜索（复用 AI Key）' },
+  { value: 'bocha', label: '博查（中文电商）' },
+  { value: 'tavily', label: 'Tavily' },
+  { value: 'serper', label: 'Serper（Google）' },
+]
+
+const isDeepSeekProvider = computed(() => form.search_provider === 'deepseek')
+const deepSeekBaseOk = computed(() =>
+  /deepseek\.com/i.test(form.llm_base_url || 'https://api.deepseek.com'),
+)
+const needSearchKey = computed(() => !isDeepSeekProvider.value)
+
 const noChannel = computed(() => channels.value.length === 0)
 const quietHours = computed(() => form.quiet_hours || '23:30-08:00')
 
@@ -153,6 +172,7 @@ async function saveBlock(label: string, keys: string[], extra: Record<string, st
     const value = form[key] ?? ''
     if (key === 'llm_api_key' && !value.trim()) continue
     if (key === 'telegram_token' && !value.trim()) continue
+    if (key === 'search_api_key' && !value.trim()) continue
     values[key] = value
   }
   try {
@@ -178,7 +198,8 @@ function saveNotify(): Promise<void> {
 function saveAi(): Promise<void> {
   return saveBlock('AI 设置', ['llm_enabled', 'llm_auto', 'llm_gate_alerts', 'llm_competitor_n',
     'llm_vision_enabled', 'llm_max_images', 'llm_base_url', 'llm_model', 'llm_api_key',
-    'llm_top_n', 'min_samples', 'contact_enabled'])
+    'llm_top_n', 'min_samples', 'contact_enabled', 'search_enabled', 'search_provider',
+    'search_max_results', 'search_api_key'])
 }
 
 function setLlmEnabled(value: boolean): void {
@@ -191,6 +212,10 @@ function setLlmAuto(value: boolean): void {
 
 function setLlmVision(value: boolean): void {
   form.llm_vision_enabled = value ? '1' : '0'
+}
+
+function setSearchEnabled(value: boolean): void {
+  form.search_enabled = value ? '1' : '0'
 }
 
 // 门控影响「会不会收到推送」，和写操作开关一样拨动即存，避免以为开了其实没保存
@@ -715,6 +740,65 @@ onBeforeUnmount(() => {
               @update:model-value="setContactEnabled"
             />
           </div>
+        </div>
+
+        <div class="mt-4 border-b border-line pb-3.5">
+          <div class="flex items-center justify-between gap-4">
+            <div>
+              <p class="text-[12.5px] text-ink">AI 查不到一手价时联网查价</p>
+              <p class="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+                用型号搜一次公开报价（京东/天猫等），再让模型从结果里提取一手价；只读搜索，不登录电商账号、不抓详情页。默认 DeepSeek 官方搜索，复用下方 AI Key，不需要额外搜索 Key；型号和标题会发给搜索服务。
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-[10.5px]" :class="form.search_enabled === '1' ? 'text-jade' : 'text-muted'">
+                {{ form.search_enabled === '1' ? '开' : '关' }}
+              </span>
+              <Toggle
+                :model-value="form.search_enabled === '1'"
+                label="联网查价"
+                @update:model-value="setSearchEnabled"
+              />
+            </div>
+          </div>
+          <div class="mt-3 grid gap-4 sm:grid-cols-2">
+            <FormField label="搜索服务" help="默认 DeepSeek 官方搜索；博查对中文电商更友好，Tavily / Serper 需要能访问境外接口">
+              <SelectField v-model="form.search_provider" :options="providerOptions" aria-label="搜索服务" />
+            </FormField>
+            <FormField
+              v-if="needSearchKey"
+              label="搜索 API Key"
+              :help="hasSearchKey ? '已保存；留空表示不改' : '还没保存过搜索 Key'"
+            >
+              <input
+                v-model="form.search_api_key"
+                type="password"
+                class="field font-mono text-[12px]"
+                :placeholder="hasSearchKey ? '已保存（留空不改）' : '博查 / Tavily / Serper 的 Key'"
+                autocomplete="off"
+              />
+            </FormField>
+            <FormField label="返回条数" help="每次最多取几条搜索结果（1-8），越多越准也越费 token">
+              <input v-model="form.search_max_results" type="number" min="1" max="8" class="field num" />
+            </FormField>
+          </div>
+          <p v-if="form.search_enabled === '1' && needSearchKey && !hasSearchKey" class="mt-2 text-[10.5px] text-ochre">
+            还没填搜索 API Key，联网查价不会生效。
+          </p>
+          <p v-if="form.search_enabled === '1' && isDeepSeekProvider && !hasLlmKey" class="mt-2 text-[10.5px] text-ochre">
+            DeepSeek 搜索复用 AI API Key，请先在下方填写 AI API Key（环境变量配置可忽略）。
+          </p>
+          <p v-if="form.search_enabled === '1' && isDeepSeekProvider && !deepSeekBaseOk" class="mt-1 text-[10.5px] text-ochre">
+            当前 Base URL 不是 api.deepseek.com，DeepSeek 官方搜索不可用；请改回官方地址或切换搜索服务。
+          </p>
+          <p v-if="needSearchKey" class="mt-1 text-[10.5px] text-muted">
+            旧搜索服务 Key 获取：
+            <a class="underline decoration-line underline-offset-2 hover:text-ink" href="https://open.bocha.cn" target="_blank" rel="noreferrer">博查</a>
+            ·
+            <a class="underline decoration-line underline-offset-2 hover:text-ink" href="https://tavily.com" target="_blank" rel="noreferrer">Tavily</a>
+            ·
+            <a class="underline decoration-line underline-offset-2 hover:text-ink" href="https://serper.dev" target="_blank" rel="noreferrer">Serper</a>
+          </p>
         </div>
 
         <div class="mt-4 grid gap-4 sm:grid-cols-2">

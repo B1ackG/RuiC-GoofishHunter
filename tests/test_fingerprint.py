@@ -80,3 +80,38 @@ def test_session_exposes_linger_scroll():
     from hunter.goofish.session import SCROLL_JS
 
     assert "scrollBy" in SCROLL_JS
+
+
+def test_absurd_viewport_falls_back_to_sane_default():
+    """实测踩过：抓到 565410×1255134 的视口，下次启动 Edge 建窗口时当场退出，
+    Playwright 只报 TargetClosedError。离谱尺寸必须退回默认值。"""
+    fp = fingerprint.normalize_fingerprint({
+        "user_agent": "Mozilla/5.0 Android Mobile",
+        "viewport": {"width": 565410, "height": 1255134},
+        "device_scale_factor": 1372,
+    })
+    assert fp["viewport"] == fingerprint.DEFAULT_VIEWPORT
+    assert fp["device_scale_factor"] == fingerprint.DEFAULT_DEVICE_SCALE_FACTOR
+
+
+def test_apply_to_options_sanitizes_legacy_bad_fingerprint():
+    """老版本已经写到磁盘的坏指纹，套参数时也要被夹回来。"""
+    legacy = {
+        "user_agent": "Mozilla/5.0 Android Mobile",
+        "viewport": {"width": 565410, "height": 1255134},
+        "device_scale_factor": 2.625,
+        "is_mobile": True,
+    }
+    base = {"user_agent": "default", "viewport": {"width": 412, "height": 915}}
+    applied = fingerprint.apply_to_options(base, legacy, mobile=True)
+    assert applied["viewport"] == {"width": 412, "height": 915}
+    assert applied["user_agent"].endswith("Android Mobile")
+
+
+def test_viewport_single_axis_overflow_keeps_other_axis():
+    assert fingerprint.sane_viewport(390, 900000) == {"width": 390, "height": 915}
+    assert fingerprint.sane_viewport(12, 700) == {"width": 412, "height": 700}
+    assert fingerprint.sane_viewport(1440, 900, default={"width": 1280, "height": 800}) == {
+        "width": 1440, "height": 900,
+    }
+

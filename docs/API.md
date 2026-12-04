@@ -94,7 +94,9 @@
   "score": 82, "verdict": "强烈推荐", "discount_pct": 18.4, "market_median": 2600,
   "market_count": 9, "flags_json": ["包邮"], "reasons_json": ["比同规格下四分位低 18.4%（...）"],
   "breakdown_json": {"价格": 23.5, "成色": 9.9, "卖家": 5.4, "风险": -2},
-  "llm": {"verdict": "buy", "summary": "...", "ask_seller": "..."} | null
+  "llm": {"verdict": "buy", "summary": "...", "ask_seller": "...",
+          "product_model": "vivo X200 Pro 16+512", "retail_price": 5299,
+          "retail_discount_pct": 58.5, "retail_bonus": 2} | null
 }
 ```
 
@@ -107,7 +109,7 @@
 `GET /api/items/{item_id}?watch_id=1` →
 `{"item": {...}, "scores": [...], "selected_score": {...}, "snapshots": [...], "seller": {...},
 "messages": [...], "followups": [...], "market": {...}, "price_track": {...},
-"competitors": [...], "prompt_version": "hunter-adj-4"}`
+"competitors": [...], "prompt_version": "hunter-adj-5"}`
 
 - `selected_score`：传 `watch_id` 时取该关注下的评分；该关注没给这条打过分则为 `null`
   （不会退回别的关注）。不传时取分数最高的那条。
@@ -125,6 +127,13 @@
 
 `llm_stale=true` 表示价格/描述/成色/卖家信息变过，旧结论不可靠；`prompt_version` 与
 `/api/health` 不一致时也视为旧版结论。
+
+`llm` 里的一手价字段：`product_model`（识别出的型号）、`retail_price`（同配置全新参考价）、
+`retail_price_basis`（口径）、`retail_price_source`（`field`=模型直接填的数字，`basis`=从口径文字兜底提取，
+`web`=联网查价）、`retail_price_url`（联网查价的来源链接）、`retail_confidence`、`retail_discount_pct`
+（后端按 `(retail_price - 现价) / retail_price` 重算，负值表示标价高于一手价）、`retail_bonus`（对 AI 分的修正，
+-6 ~ +6）、`retail_used`（false 表示只展示不计分）、`retail_note`（不计分原因）。
+`ai_score_base` 是修正前的模型原始分，`llm_ai_score` 是修正后的最终分（用于「AI 优先」排序）。
 
 `POST /api/items/{item_id}/feedback` body `{"feedback": "good|bad|deal|", "note": ""}`。
 标 `deal` 会同时把商品收起（`sold_source="feedback"`）；改成其它值或清空会恢复在售，
@@ -191,7 +200,7 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 - `POST /api/accounts/{name}/login` → 打开扫码窗口，返回 `{"started": true}`
 - `GET /api/accounts/{name}/status` → `{"pending": bool, "logged_in": bool, "detail": "..."}`
 - `POST /api/accounts/{name}/import` body `{"path": "/abs/path.json"}`
-- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才每轮自动复核；`contact_enabled="0"` 时禁止发消息
+- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才每轮自动复核；`contact_enabled="0"` 时禁止发消息。`search_provider` 默认 `deepseek`（复用 `has_llm_key`），`has_search_key` 只对博查/Tavily/Serper 有意义。
 - `llm_gate_alerts="1"`：AI 判定放弃（置信度 ≥0.6）的条目不推送；没复核/过期/低置信度照推
 - `llm_competitor_n`：每次复核带几条同规格竞品进 prompt（1–8，默认 6）
 - `llm_vision_enabled="1"`：是否把实拍图发给多模态模型；`llm_max_images` 控制张数（0–5，默认 3）

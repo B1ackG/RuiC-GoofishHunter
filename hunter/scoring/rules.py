@@ -31,7 +31,8 @@ BAD_PATTERNS: list[tuple[str, str, int, bool]] = [
     (r"有锁|卡贴|黑解|超雪|激活锁|id\s*锁", "有锁/卡贴机", 30, True),
     (r"主板.{0,4}(修|换)|换过主板|大修", "主板维修", 22, True),
     (r"拆修|维修过|修过|换过屏|换屏|换过电池|更换过|售后修|修过主板", "拆修记录", 13, False),
-    (r"暗病|时好时坏|偶尔死机|无法开机|开不了机", "功能异常", 20, False),
+    (r"暗病|时好时坏|偶尔死机", "功能异常", 20, False),
+    (r"无法开机|开不了机|不能开机|开机无反应|黑屏不亮", "无法开机", 26, True),
     (r"仅.{0,4}(?:自提|面交)|只.{0,4}(?:自提|面交|出本地)|本地自提|同城自提|不邮寄|不出外地|外地不出|外地不(?:出|邮|发)", "仅自提", 9, False),
     (r"商家|贩子|工作室|批量|回收|长期收|代拍", "疑似商家", 12, False),
     (r"无锁|可验机|验货宝", "", 0, False),   # 命中也不扣，占位说明这些不是风险
@@ -49,6 +50,65 @@ VERDICT_STRONG = "强烈推荐"
 VERDICT_WATCH = "值得看"
 VERDICT_HOLD = "观望"
 VERDICT_SKIP = "放弃"
+
+# ---------------------------------------------------------------- 权重与阈值
+# 评分体系的单一事实来源：改权重只动这里，别在 score_item 里散落魔数。
+# 文档见 docs/SCORING.md，测试 tests/test_rules.py::test_breakdown_reconciles_with_score。
+BASE_SCORE = 50
+
+# 价格：比同规格下四分位低 25% 吃满 +32，高 25% 吃满 -30
+PRICE_FULL_DISCOUNT = 25.0
+PRICE_MAX_BONUS = 32.0
+PRICE_MAX_PENALTY = -30.0
+PRICE_PENALTY_SLOPE = 1.2
+
+# 成色 / 卖家：中性值 0.5，乘一个跨度得到 ±分
+CONDITION_NEUTRAL = 0.5
+CONDITION_SPAN = 22.0
+SELLER_NEUTRAL = 0.5
+SELLER_SPAN = 18.0
+
+# 竞争：想要的人多说明抢不过，没人要反而好谈价
+DEMAND_CROWDED_AT = 30
+DEMAND_CROWDED = -3
+DEMAND_COLD_AT = 1
+DEMAND_COLD = 2
+
+# 加分项：包邮 / 全套 / 电池健康 / 非国行
+EXTRA_FREE_SHIPPING = 2
+EXTRA_COMPLETE_SET = 2
+EXTRA_BATTERY_GOOD = 2
+EXTRA_BATTERY_GOOD_AT = 95
+EXTRA_BATTERY_BAD = -6
+EXTRA_BATTERY_BAD_AT = 85
+EXTRA_NON_MAINLAND = -4
+
+# 属性匹配：少数没写轻扣，写了别的值 / 多数对不上按另一台机器处理
+MATCH_ABSENT_EACH = -8
+MATCH_ABSENT_CAP = -16
+MATCH_WRONG = -30
+MATCH_NOTE_BANNED = -25
+
+# 非整机（配件、空盒、驱动板…）直接重罚
+ACCESSORY_PENALTY = -45
+
+# 封顶：分数是 0–100，硬约束再压一道
+CONDITION_LOW_AT = 0.35          # ≤7 成新
+CAP_CONDITION_LOW = 60
+CONDITION_MID_AT = 0.5           # ≤8 成新
+CAP_CONDITION_MID = 74
+CAP_MATCH_WRONG = 45             # 不是这台机器，不进推荐位
+CAP_HARD = 35                    # 硬伤 / 排除词 / 配件
+
+# 分档：≥80 强烈推荐，65–79 值得看，50–64 观望，<50 放弃
+VERDICT_STRONG_AT = 80
+VERDICT_WATCH_AT = 65
+VERDICT_HOLD_AT = 50
+
+# 拆分展示顺序：前端按这个顺序画条形图
+BREAKDOWN_ORDER = (
+    "价格", "成色", "卖家", "新鲜度", "竞争", "加分项", "风险", "匹配", "非整机", "封顶",
+)
 
 
 def _fold_keyword_text(text: str) -> str:
@@ -378,10 +438,11 @@ def seller_trust(seller: Optional[SellerInfo], item_count_hint: Optional[int] = 
 
 
 # 闲鱼二手手机行情：默认按「最新发布」排序，曝光红利几乎都集中在前 24 小时；
-# 3 天后首轮买家已经扫过，7 天没出手说明价格没优势，30 天以上基本是挑剩的老库存，
-# 超过 90 天按无人问津处理。新鲜度独立给 +25 ~ -100 分，最终分数仍裁到 0–100。
+# 3 天后首轮买家已经扫过，7 天没出手说明价格没优势，30 天以上基本是挑剩的老库存。
+# 新鲜度最多扣 45：再往下扣会把老货全压到 0 分、彼此失去区分度；
+# 「30 天以上不推荐」交给年龄封顶表达（见 _finalize），而不是靠无限扣分。
 FRESHNESS_MAX_BONUS = 25
-FRESHNESS_MAX_PENALTY = -100
+FRESHNESS_MAX_PENALTY = -45
 FRESHNESS_CURVE: list[tuple[float, int]] = [
     (1, FRESHNESS_MAX_BONUS),  # 1 小时内：抢先议价窗口
     (3, 22),                   # 3 小时内：曝光红利最足
@@ -392,15 +453,19 @@ FRESHNESS_CURVE: list[tuple[float, int]] = [
     (72, 0),                   # 3 天内：新鲜度归零，中性
     (168, -10),                # 3–7 天：首轮买家已经扫过
     (336, -25),                # 7–14 天：热度窗口过去
-    (504, -40),                # 14–21 天：两周没出手，多半是价格没优势
-    (720, -55),                # 21–30 天：快满一个月，折价空间被磨掉
-    (1440, -70),               # 30–60 天：老库存，除非大降价
-    (2160, -85),               # 60–90 天：两个多月没卖掉
+    (504, -33),                # 14–21 天：两周没出手，多半是价格没优势
+    (720, -38),                # 21–30 天：快满一个月，折价空间被磨掉
+    (1440, -42),               # 30–60 天：老库存，除非大降价
+    (2160, -44),               # 60–90 天：两个多月没卖掉
 ]
+
+# 挂了 30 天以上：分数封顶 45（放弃），但 0–45 之间仍按价格/成色排先后
+STALE_AFTER_HOURS = 720
+CAP_STALE = 45
 
 
 def _freshness_points(publish_at: Optional[str]) -> tuple[int, Optional[float]]:
-    """发布越久扣得越狠：前 1 小时 +25，超过 90 天直接 -100。"""
+    """发布越久扣得越狠：前 1 小时 +25，超过 90 天扣满 -45。"""
     if not publish_at:
         return 0, None
     try:
@@ -415,6 +480,38 @@ def _freshness_points(publish_at: Optional[str]) -> tuple[int, Optional[float]]:
         FRESHNESS_MAX_PENALTY,
     )
     return max(FRESHNESS_MAX_PENALTY, min(FRESHNESS_MAX_BONUS, points)), hours
+
+
+def _finalize(raw: float, *, grade: float, match: AttributeMatch, hard: bool,
+              age_hours: Optional[float] = None) -> tuple[int, list[str]]:
+    """统一封顶：0–100 → 成色 → 挂太久 → 属性 → 硬伤，取最严的一条。
+
+    返回 (最终分, 封顶说明)；说明只写真正压低了分数的条件。
+    封顶差额由调用方记进 breakdown["封顶"]，这样明细逐项相加能还原总分。
+    """
+    notes: list[str] = []
+    final = int(max(0, min(100, round(raw))))
+    if raw > 100:
+        notes.append("各维度加分合计超过 100，按 100 计")
+    elif raw < 0:
+        notes.append("各维度扣分合计低于 0，按 0 计")
+
+    caps: list[tuple[int, str]] = []
+    if grade <= CONDITION_LOW_AT:
+        caps.append((CAP_CONDITION_LOW, f"成色 7 成新及以下，封顶 {CAP_CONDITION_LOW}"))
+    elif grade <= CONDITION_MID_AT:
+        caps.append((CAP_CONDITION_MID, f"成色 8 成新，封顶 {CAP_CONDITION_MID}"))
+    if age_hours is not None and age_hours > STALE_AFTER_HOURS:
+        caps.append((CAP_STALE, f"挂了 30 天以上，封顶 {CAP_STALE}"))
+    if match.wrong:
+        caps.append((CAP_MATCH_WRONG, f"商品不是同一台机器，封顶 {CAP_MATCH_WRONG}"))
+    if hard:
+        caps.append((CAP_HARD, f"有硬伤（进水/非原装/配件/排除词等），封顶 {CAP_HARD}"))
+    for cap, note in caps:
+        if final > cap:
+            final = cap
+            notes.append(note)
+    return final, notes
 
 
 def score_item(
@@ -436,7 +533,6 @@ def score_item(
     reasons: list[str] = []
     flags: list[str] = []
     breakdown: dict[str, float] = {}
-    score = 50.0
 
     # 属性匹配先算：它决定价格分能不能用（不是同一台机器，行情基准就不适用）
     match = match_attributes(title, keyword, desc, labels)
@@ -453,23 +549,20 @@ def score_item(
         breakdown["价格"] = 0
         reasons.append(f"市场样本不足（{market.basis}），价格暂时无法比较")
     elif discount >= 0:
-        points = min(32.0, discount / 25 * 32)      # 低于下四分位 25% 就吃满
+        points = min(PRICE_MAX_BONUS, discount / PRICE_FULL_DISCOUNT * PRICE_MAX_BONUS)
         breakdown["价格"] = round(points, 1)
         reasons.append(
             f"比{market.basis.split(' · ')[0]} 下四分位低 {discount:.1f}%"
             f"（¥{price:,.0f} vs ¥{market.p25:,.0f}）"
         )
     else:
-        points = max(-30.0, discount * 1.2)
+        points = max(PRICE_MAX_PENALTY, discount * PRICE_PENALTY_SLOPE)
         breakdown["价格"] = round(points, 1)
         reasons.append(f"比下四分位高 {abs(discount):.1f}%，不是捡漏价")
-    score += breakdown["价格"]
 
     # 2) 成色
     grade, grade_name = condition_grade(labels, desc)
-    condition_points = (grade - 0.5) * 22
-    breakdown["成色"] = round(condition_points, 1)
-    score += condition_points
+    breakdown["成色"] = round((grade - CONDITION_NEUTRAL) * CONDITION_SPAN, 1)
     if grade >= 0.9:
         reasons.append(f"成色标注「{grade_name}」")
     elif grade <= 0.46:
@@ -477,9 +570,7 @@ def score_item(
 
     # 3) 卖家
     trust, seller_notes = seller_trust(seller)
-    seller_points = (trust - 0.5) * 18
-    breakdown["卖家"] = round(seller_points, 1)
-    score += seller_points
+    breakdown["卖家"] = round((trust - SELLER_NEUTRAL) * SELLER_SPAN, 1)
     if trust >= 0.8:
         reasons.append("卖家画像像个人：" + "、".join(seller_notes or ["信用极好"]))
     elif trust <= 0.35:
@@ -488,7 +579,6 @@ def score_item(
     # 4) 新鲜度 / 竞争度
     fresh_points, age_hours = _freshness_points(publish_at)
     breakdown["新鲜度"] = fresh_points
-    score += fresh_points
     if age_hours is not None:
         days = max(1, int(age_hours // 24))
         if age_hours <= 1:
@@ -519,37 +609,35 @@ def score_item(
 
     demand_points = 0
     if want_cnt is not None:
-        if want_cnt >= 30:
-            demand_points = -3
+        if want_cnt >= DEMAND_CROWDED_AT:
+            demand_points = DEMAND_CROWDED
             reasons.append(f"{want_cnt} 人想要，抢的人多")
-        elif want_cnt <= 1:
-            demand_points = 2
+        elif want_cnt <= DEMAND_COLD_AT:
+            demand_points = DEMAND_COLD
     breakdown["竞争"] = demand_points
-    score += demand_points
 
     # 5) 赠品与邮费
     extras = 0
     if transport_fee == 0:
-        extras += 2
+        extras += EXTRA_FREE_SHIPPING
         flags.append("包邮")
     if ACCE_RE.search(desc or ""):
-        extras += 2
+        extras += EXTRA_COMPLETE_SET
         reasons.append("描述里有全套/原盒等完整度信息")
     battery = BATTERY_RE.search(desc or "")
     if battery:
         health = int(battery.group(1))
-        if health >= 95:
-            extras += 2
+        if health >= EXTRA_BATTERY_GOOD_AT:
+            extras += EXTRA_BATTERY_GOOD
             reasons.append(f"电池健康 {health}%")
-        elif health < 85:
-            extras -= 6
+        elif health < EXTRA_BATTERY_BAD_AT:
+            extras += EXTRA_BATTERY_BAD
             flags.append(f"电池{health}%偏低")
     version = labels.get("版本", "")
     if version and "国行" not in version:
-        extras -= 4
+        extras += EXTRA_NON_MAINLAND
         flags.append(f"{version}")
     breakdown["加分项"] = extras
-    score += extras
 
     # 6) 风险
     haystack = (
@@ -565,7 +653,6 @@ def score_item(
         if flag not in flags:
             flags.append(flag)
     breakdown["风险"] = -risk_penalty
-    score += breakdown["风险"]
     if risk_flags:
         reasons.append("风险信号：" + "、".join(risk_flags))
 
@@ -576,8 +663,7 @@ def score_item(
     ):
         if "疑似配件/非整机" not in flags:
             flags.append("疑似配件/非整机")
-        score -= 45
-        breakdown["整机"] = -45
+        breakdown["非整机"] = ACCESSORY_PENALTY
         hard = True
 
     # 8) 商品属性（名称只用于搜索，不参与判定）
@@ -586,12 +672,10 @@ def score_item(
     if banned_hits:
         flags.append("含排除词")
         reasons.append("标题包含备注排除词：" + "、".join(banned_hits[:3]))
-        score -= 25
-        breakdown["匹配"] = -25
+        breakdown["匹配"] = MATCH_NOTE_BANNED
         hard = True          # 用户明确排除的东西，不该只是扣点分了事
     elif match.wrong:
-        breakdown["匹配"] = -30
-        score -= 30
+        breakdown["匹配"] = MATCH_WRONG
         if match.conflict:
             flags.append("规格冲突：" + "、".join(match.conflict[:3]))
             reasons.append("商品属性写了别的值：" + "、".join(match.conflict[:4]))
@@ -601,31 +685,24 @@ def score_item(
                 "商品属性多数没提：" + "、".join(match.absent[:4]) + "，按不是同一台机器处理"
             )
     elif match.absent:
-        penalty = -min(16, 8 * len(match.absent))
-        breakdown["匹配"] = penalty
-        score += penalty
+        breakdown["匹配"] = max(MATCH_ABSENT_CAP, MATCH_ABSENT_EACH * len(match.absent))
         flags.append("属性未写：" + "、".join(match.absent[:3]))
         reasons.append("商品属性没提：" + "、".join(match.absent[:4]))
 
-    # 裁到 0–100：新鲜度最多扣 100 分，单条商品也不会出现负分
-    final = int(max(0, min(100, round(score))))
-    # 成色是硬约束：7 成新的机器再便宜也不该排在「强烈推荐」
-    if grade <= 0.35:
-        final = min(final, 60)
-    elif grade <= 0.5:
-        final = min(final, 74)
-    # 对不上的机器（写了别的值 / 多数属性不符）不进推荐位
-    if match.wrong:
-        final = min(final, 45)
+    # 汇总：基础分 + 各维度，一次性封顶；封顶差额单独记一行，保证明细能加回总分
+    raw = BASE_SCORE + sum(breakdown.values())
+    final, cap_notes = _finalize(raw, grade=grade, match=match, hard=hard, age_hours=age_hours)
+    if abs(final - raw) >= 1:
+        breakdown["封顶"] = round(final - raw, 1)
+    reasons.extend(cap_notes)
 
     if hard:
-        final = min(final, 35)
         verdict = VERDICT_SKIP
-    elif final >= 80:
+    elif final >= VERDICT_STRONG_AT:
         verdict = VERDICT_STRONG
-    elif final >= 65:
+    elif final >= VERDICT_WATCH_AT:
         verdict = VERDICT_WATCH
-    elif final >= 50:
+    elif final >= VERDICT_HOLD_AT:
         verdict = VERDICT_HOLD
     else:
         verdict = VERDICT_SKIP

@@ -201,6 +201,51 @@ def test_item_detail_exposes_market_track_and_competitors(fresh_db):
     assert {row["item_id"] for row in body["competitors"]} == {"2001", "2002"}
 
 
+def test_settings_masks_search_key(fresh_db):
+    repo.settings_set({"search_api_key": "sk-search"})
+    body = client.get("/api/settings").json()
+    assert "search_api_key" not in body
+    assert body["has_search_key"] is True
+
+    client.put("/api/settings", json={"values": {"search_api_key": ""}})
+    assert repo.settings_all()["search_api_key"] == "sk-search"
+
+
+def test_items_list_exposes_retail_price(fresh_db):
+    """商品库列表直接读 llm.retail_price 展示一手价，不额外查详情。"""
+    watch = _watch()
+    _seed("1001", 2200)
+    repo.score_upsert("1001", watch.id, ScoreResult(score=82, verdict="强烈推荐"))
+    repo.score_set_llm("1001", watch.id, {
+        "verdict": "buy", "confidence": 0.8, "ai_score": 82,
+        "product_model": "vivo X200 Pro 16+512",
+        "retail_price": 5299, "retail_price_basis": "官方首发价",
+        "retail_discount_pct": 58.5, "retail_bonus": 2, "retail_used": True,
+    })
+    rows = client.get("/api/items", params={"watch_id": watch.id}).json()["items"]
+    assert rows[0]["llm"]["retail_price"] == 5299
+    assert rows[0]["llm"]["retail_discount_pct"] == 58.5
+
+
+def test_item_detail_exposes_retail_price_fields(fresh_db):
+    watch = _watch()
+    _seed("1001", 2200)
+    repo.score_upsert("1001", watch.id, ScoreResult(score=82, verdict="强烈推荐"))
+    repo.score_set_llm("1001", watch.id, {
+        "verdict": "buy", "confidence": 0.8, "ai_score": 82, "ai_score_base": 80,
+        "product_model": "vivo X200 Pro 16+512", "product_year": 2024,
+        "retail_price": 5299, "retail_price_basis": "官方首发价",
+        "retail_discount_pct": 58.5, "retail_bonus": 2, "retail_used": True,
+    })
+    body = client.get("/api/items/1001").json()
+    llm_row = body["selected_score"]["llm"]
+    assert llm_row["product_model"] == "vivo X200 Pro 16+512"
+    assert llm_row["retail_price"] == 5299
+    assert llm_row["retail_discount_pct"] == 58.5
+    assert llm_row["retail_bonus"] == 2
+    assert body["selected_score"]["llm_ai_score"] == 82
+
+
 def test_review_endpoint_requires_ai_key(fresh_db):
     _seed("1001")
     repo.score_upsert("1001", _watch().id, ScoreResult(score=80, verdict="值得看"))

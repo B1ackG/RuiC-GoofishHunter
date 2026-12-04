@@ -194,8 +194,108 @@ def test_prompt_budget_trims_competitors_before_desc():
     assert "（竞品过多，已省略）" in prompt
 
 
-def test_prompt_version_is_v4():
-    assert llm.PROMPT_VERSION == "hunter-adj-4"
+def test_prompt_version_is_v5():
+    assert llm.PROMPT_VERSION == "hunter-adj-5"
+
+
+def test_prompt_asks_for_model_and_retail_price():
+    prompt = _full_prompt()
+    assert "【一手价】" in prompt
+    assert "product_model" in prompt and "retail_price" in prompt
+    assert "retail_confidence" in prompt
+    assert "原价（卖家填，不可信）" in prompt
+    assert "数字字段就不能是 null" in prompt
+
+
+def test_retail_discount_is_computed_from_price():
+    payload = llm.normalize_payload(
+        {"verdict": "buy", "confidence": 0.8, "ai_score": 78,
+         "product_model": "vivo X200 Pro 16+512",
+         "product_model_confidence": 0.9,
+         "product_year": 2024,
+         "retail_price": "¥5,299",
+         "retail_price_basis": "官方首发价",
+         "retail_confidence": 0.8},
+        model="m", price=2200,
+    )
+    assert payload["retail_price"] == 5299
+    assert payload["retail_discount_pct"] == 58.5
+    assert payload["retail_bonus"] == 2
+    assert payload["retail_used"] is True
+    assert payload["ai_score_base"] == 78
+    assert payload["ai_score"] == 80
+
+
+def test_retail_discount_ignored_when_confidence_low():
+    payload = llm.normalize_payload(
+        {"verdict": "watch", "ai_score": 70,
+         "product_model": "某机", "product_model_confidence": 0.3,
+         "retail_price": 5000, "retail_confidence": 0.9},
+        model="m", price=2000,
+    )
+    assert payload["retail_discount_pct"] == 60.0
+    assert payload["retail_bonus"] == 0
+    assert payload["retail_used"] is False
+    assert "置信度" in payload["retail_note"]
+    assert payload["ai_score"] == 70
+
+
+def test_retail_missing_price_keeps_ai_score():
+    payload = llm.normalize_payload(
+        {"verdict": "watch", "ai_score": 70}, model="m", price=2000,
+    )
+    assert payload["retail_price"] is None
+    assert payload["retail_discount_pct"] is None
+    assert payload["retail_bonus"] == 0
+    assert payload["retail_used"] is False
+    assert payload["ai_score"] == 70
+
+
+def test_retail_above_asking_price_penalizes():
+    payload = llm.normalize_payload(
+        {"verdict": "skip", "ai_score": 60,
+         "product_model": "iPhone 15 128G", "product_model_confidence": 0.9,
+         "retail_price": 2000, "retail_confidence": 0.9},
+        model="m", price=2200,
+    )
+    assert payload["retail_discount_pct"] == -10.0
+    assert payload["retail_bonus"] == -6
+    assert payload["ai_score"] == 54
+
+
+def test_retail_price_out_of_range_is_ignored():
+    payload = llm.normalize_payload(
+        {"verdict": "watch", "ai_score": 70,
+         "product_model": "x", "product_model_confidence": 0.9,
+         "retail_price": 20, "retail_confidence": 0.9},
+        model="m", price=100,
+    )
+    assert payload["retail_price"] is None
+    assert payload["retail_bonus"] == 0
+
+
+def test_retail_without_ai_score_does_not_crash():
+    payload = llm.normalize_payload(
+        {"verdict": "watch",
+         "product_model": "x", "product_model_confidence": 0.9,
+         "retail_price": 1000, "retail_confidence": 0.9},
+        model="m", price=400,
+    )
+    assert payload["ai_score"] is None
+    assert payload["retail_discount_pct"] == 60.0
+    assert payload["retail_bonus"] == 4
+
+
+def test_retail_bonus_clamps_ai_score():
+    payload = llm.normalize_payload(
+        {"verdict": "buy", "ai_score": 98,
+         "product_model": "x", "product_model_confidence": 0.9,
+         "retail_price": 10000, "retail_confidence": 0.9},
+        model="m", price=1000,
+    )
+    assert payload["retail_discount_pct"] == 90.0
+    assert payload["retail_bonus"] == 6
+    assert payload["ai_score"] == 100
 
 
 def test_prompt_includes_criteria_and_seller_story():
@@ -355,6 +455,59 @@ def test_adjudicate_retries_once_on_timeout(monkeypatch):
     ))
     assert calls["n"] == 2
     assert payload["verdict"] == "buy"
+
+
+def test_extract_retail_price_from_search_results(monkeypatch):
+    class PriceClient(_FakeClient):
+        async def post(self, url, json=None, headers=None):
+            _FakeClient.last_body = json
+            return _FakeResponse({"choices": [{"message": {
+                "content": '{"retail_price":"¥99.9","retail_price_basis":"京东自营 ¥99.9",'
+                           '"retail_confidence":0.8,"source_url":"https://item.jd.com/1"}'
+            }}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", PriceClient)
+    found = asyncio.run(llm.extract_retail_price(
+        model_name="狼途 GK65",
+        title="狼途 LANGTU GK65 三模机械键盘 65键",
+        price=55,
+        results=[{"title": "狼途 GK65", "url": "https://item.jd.com/1",
+                  "snippet": "京东自营 99.9 元"}],
+        settings={"llm_enabled": "1", "llm_api_key": "sk-test",
+                  "llm_base_url": "https://api.deepseek.com", "llm_model": "deepseek-flash"},
+    ))
+    assert found["retail_price"] == 99.9
+    assert found["retail_confidence"] == 0.8
+    assert found["source_url"] == "https://item.jd.com/1"
+    assert "京东自营" in found["retail_price_basis"]
+    assert _FakeClient.last_body["thinking"] == {"type": "disabled"}
+    assert _FakeClient.last_body["response_format"] == {"type": "json_object"}
+
+
+def test_extract_retail_price_rejects_null_or_out_of_range(monkeypatch):
+    class NullClient(_FakeClient):
+        async def post(self, url, json=None, headers=None):
+            return _FakeResponse({"choices": [{"message": {
+                "content": '{"retail_price": null, "retail_confidence": 0.9}'
+            }}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", NullClient)
+    assert asyncio.run(llm.extract_retail_price(
+        model_name="X", results=[{"title": "x", "url": "", "snippet": "x"}],
+        settings={"llm_enabled": "1", "llm_api_key": "sk-test"},
+    )) is None
+
+    class CheapClient(_FakeClient):
+        async def post(self, url, json=None, headers=None):
+            return _FakeResponse({"choices": [{"message": {
+                "content": '{"retail_price": 19, "retail_confidence": 0.9}'
+            }}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", CheapClient)
+    assert asyncio.run(llm.extract_retail_price(
+        model_name="X", results=[{"title": "x", "url": "", "snippet": "x"}],
+        settings={"llm_enabled": "1", "llm_api_key": "sk-test"},
+    )) is None
 
 
 def test_generate_criteria_disables_thinking(monkeypatch):

@@ -3,8 +3,8 @@ from datetime import datetime, timedelta
 
 from hunter.models import MarketStats, SellerInfo
 from hunter.scoring.rules import (
-    condition_grade, exclude_tokens, match_attributes, score_item, search_text,
-    seller_trust, title_hits_keyword,
+    BASE_SCORE, BREAKDOWN_ORDER, condition_grade, exclude_tokens, match_attributes,
+    score_item, search_text, seller_trust, title_hits_keyword,
 )
 
 
@@ -54,6 +54,22 @@ def test_water_damage_is_hard_skip():
     )
     assert "进水" in result.flags
     assert result.verdict == "放弃"
+
+
+def test_dead_device_is_hard_skip():
+    # 「开不了机」是坏机器，和「暗病」这种自述瑕疵不该同档
+    result = score_item(
+        title="vivo X200 Pro 16+512 无法开机",
+        price=900,
+        market=_market(),
+        labels={"成色": "9成新"},
+        desc="屏幕完好，就是开不了机，便宜出",
+        seller=_seller(),
+        keyword="vivo x200 pro",
+    )
+    assert "无法开机" in result.flags
+    assert result.verdict == "放弃"
+    assert result.score <= 35
 
 
 def test_locked_overseas_model_is_hard_skip():
@@ -125,10 +141,10 @@ def _published(hours: float) -> str:
     return (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
 
 
-def test_freshness_curve_bonus_to_hard_penalty():
+def test_freshness_curve_bonus_to_capped_penalty():
     cases = [
         (0.5, 25), (2, 22), (5, 18), (10, 12), (20, 6), (40, 2), (60, 0),
-        (120, -10), (240, -25), (400, -40), (600, -55), (1000, -70),
+        (120, -10), (240, -25), (400, -33), (600, -38), (1000, -42),
     ]
     results = []
     for hours, expected in cases:
@@ -141,17 +157,17 @@ def test_freshness_curve_bonus_to_hard_penalty():
         results.append(result)
 
     assert results[-1].score <= results[0].score - 30
-    assert results[-1].score == 0  # 最多扣到 0，不出现负分
-    assert "老库存" in " ".join(results[-1].reasons)
+    assert results[-1].score < 50              # 挂了 40 天，进不了推荐位
     assert "挂了 30 天以上" in results[-1].flags
+    assert "老库存" in " ".join(results[-1].reasons)
 
     extreme = score_item(
         title="vivo X200 Pro 16+512", price=2400, market=_market(),
         labels={"成色": "几乎全新"}, seller=_seller(),
         keyword="16+512", publish_at=_published(24 * 100),
     )
-    assert extreme.breakdown["新鲜度"] == -100
-    assert extreme.score == 0
+    assert extreme.breakdown["新鲜度"] == -45   # 最多扣到 -45，不再无限扣
+    assert extreme.score <= 45
     assert "挂了 90 天以上" in extreme.flags
 
     mid = score_item(
@@ -160,6 +176,23 @@ def test_freshness_curve_bonus_to_hard_penalty():
         keyword="16+512", publish_at=_published(24 * 10),
     )
     assert "热度窗口基本过去" in " ".join(mid.reasons)
+
+
+def test_old_listings_keep_resolution_but_never_recommend():
+    def stuck(price):
+        return score_item(
+            title="vivo X200 Pro 16+512", price=price, market=_market(),
+            labels={"成色": "几乎全新"}, seller=_seller(),
+            keyword="16+512", publish_at=_published(24 * 100),
+        )
+
+    great = stuck(1800)      # 比 p25 低 25%，放以前也会被新鲜度压到 0
+    pricey = stuck(2600)     # 比 p25 高 8%，以前是 0 分
+
+    assert 0 < pricey.score < great.score == 45
+    assert great.verdict == "放弃" and pricey.verdict == "放弃"
+    assert "封顶 45" in " ".join(great.reasons)
+    assert "封顶" in great.breakdown
 
 
 def test_fresh_bonus_does_not_push_score_above_100():
@@ -344,3 +377,75 @@ def test_exclude_word_is_hard_not_just_points():
     assert "含排除词" in result.flags
     assert result.score <= 35
     assert result.verdict == "放弃"
+
+
+# ---------------------------------------------------------------- 评分体系的整体不变量
+def _cases():
+    return [
+        # 又便宜又新：会顶到 100
+        dict(title="vivo X200 Pro 16+512 全新", price=1800.0,
+             labels={"成色": "全新", "拆修和功能": "无任何维修", "版本": "大陆国行"},
+             desc="全套箱说全，电池健康 98%", seller=_seller(),
+             transport_fee=0, keyword="16+512", publish_at=_published(0.5)),
+        # 普通同规格：不封顶
+        dict(title="vivo X200 Pro 16+512 几乎全新", price=2400.0,
+             labels={"成色": "几乎全新"}, desc="", seller=_seller(), keyword="16+512"),
+        # 配件：-45 + 硬伤封顶
+        dict(title="vivo X200 Pro 摄影套装", price=1100.0,
+             labels={}, desc="原装包装盒，不含手机", seller=_seller(), keyword="vivo x200 pro"),
+        # 8 成新：封顶 74
+        dict(title="vivo X200 Pro 16+512 8成新", price=1800.0,
+             labels={"成色": "8成新"}, desc="", seller=_seller(), keyword="16+512"),
+        # 规格写错：封顶 45
+        dict(title="16寸1K 60hz便携屏", price=240.0,
+             labels={"成色": "几乎全新"}, desc="", seller=_seller(), keyword="144hz 2k 16寸"),
+        # 老库存：扣到 0 以下
+        dict(title="vivo X200 Pro 16+512", price=2400.0,
+             labels={"成色": "几乎全新"}, desc="", seller=_seller(), keyword="16+512",
+             publish_at=_published(24 * 120)),
+    ]
+
+
+def test_breakdown_reconciles_with_score():
+    # 界面上写着「含基础分，逐项相加后取整」，这条测试保证它真的成立
+    for case in _cases():
+        result = score_item(market=_market(), **case)
+        assert abs(BASE_SCORE + sum(result.breakdown.values()) - result.score) <= 1, (
+            case["title"], result.breakdown, result.score,
+        )
+
+
+def test_breakdown_keys_are_declared():
+    allowed = set(BREAKDOWN_ORDER)
+    for case in _cases():
+        result = score_item(market=_market(), **case)
+        assert set(result.breakdown) <= allowed, (case["title"], result.breakdown)
+
+
+def test_caps_are_explicit_and_explained():
+    accessory = score_item(market=_market(), **{
+        "title": "vivo X200 Pro 摄影套装", "price": 1100.0, "labels": {},
+        "desc": "原装包装盒，不含手机", "seller": _seller(), "keyword": "vivo x200 pro",
+    })
+    assert accessory.breakdown["非整机"] == -45
+    assert accessory.score == 35
+    assert accessory.verdict == "放弃"
+    assert "封顶 35" in " ".join(accessory.reasons)
+    assert "封顶" in accessory.breakdown
+
+    low_grade = score_item(market=_market(), **{
+        "title": "vivo X200 Pro 16+512 8成新", "price": 1800.0,
+        "labels": {"成色": "8成新"}, "desc": "", "seller": _seller(), "keyword": "16+512",
+    })
+    assert low_grade.score <= 74
+    assert "封顶 74" in " ".join(low_grade.reasons)
+
+    over = score_item(market=_market(), **{
+        "title": "vivo X200 Pro 16+512 全新", "price": 1800.0,
+        "labels": {"成色": "全新", "拆修和功能": "无任何维修", "版本": "大陆国行"},
+        "desc": "全套箱说全，电池健康 98%", "seller": _seller(),
+        "transport_fee": 0, "keyword": "16+512",
+    })
+    assert over.score == 100
+    assert "按 100 计" in " ".join(over.reasons)
+    assert over.breakdown["封顶"] < 0

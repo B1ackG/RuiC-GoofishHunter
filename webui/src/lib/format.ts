@@ -87,6 +87,12 @@ export function fmtMoney(value: number | null | undefined, fallback = '暂无'):
   return `¥${moneyFormatter.format(Math.round(value))}`
 }
 
+/** 一手价可能带小数（¥99.9），整数仍按整数显示。 */
+export function fmtRetail(value: number | null | undefined, fallback = '暂无'): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return fallback
+  return Number.isInteger(value) ? `¥${moneyFormatter.format(value)}` : `¥${value.toFixed(1)}`
+}
+
 export function fmtNumber(value: number | null | undefined, fallback = '暂无'): string {
   if (value === null || value === undefined || Number.isNaN(value)) return fallback
   return new Intl.NumberFormat('zh-CN').format(value)
@@ -270,6 +276,76 @@ export function medianGeometry(price: number | null | undefined, median: number 
     below,
     diffPct: ((median - price) / median) * 100,
   }
+}
+
+// --------------------------------------------------------------------------- 一手价
+export interface RetailInfo {
+  price: number
+  discount: number | null
+  model: string
+  basis: string
+  source: string
+  url: string
+  used: boolean
+  note: string
+}
+
+/** 商品库列表上的一手价：AI 复核拿到 retail_price 才有。 */
+export function retailInfoOf(item: ItemRow): RetailInfo | null {
+  const llm = item.llm
+  const price = llm?.retail_price
+  if (!llm || price === null || price === undefined || price <= 0) return null
+  // 折扣按当前标价复算：AI 结论可能已过期，但一手价仍是同一个型号的参考
+  const discount = item.price !== null && item.price !== undefined && item.price > 0
+    ? Math.round(((price - item.price) / price) * 1000) / 10
+    : (llm.retail_discount_pct ?? null)
+  return {
+    price,
+    discount,
+    model: (llm.product_model ?? '').trim(),
+    basis: (llm.retail_price_basis ?? '').trim(),
+    source: (llm.retail_price_source ?? 'field').trim() || 'field',
+    url: (llm.retail_price_url ?? '').trim(),
+    used: llm.retail_used !== false,
+    note: (llm.retail_note ?? '').trim(),
+  }
+}
+
+/** 列表用的短文案：低 58% / 高于一手 12% */
+export function retailDiscountText(discount: number | null | undefined): string {
+  if (discount === null || discount === undefined || Number.isNaN(discount)) return ''
+  return discount >= 0
+    ? `低 ${Math.round(discount)}%`
+    : `高于一手 ${Math.round(Math.abs(discount))}%`
+}
+
+export function retailTone(discount: number | null | undefined): 'jade' | 'red' | 'muted' {
+  if (discount === null || discount === undefined || Number.isNaN(discount)) return 'muted'
+  if (discount >= 20) return 'jade'
+  if (discount < 0) return 'red'
+  return 'muted'
+}
+
+export function retailToneClass(tone: 'jade' | 'red' | 'muted'): string {
+  if (tone === 'jade') return 'border-jade/50 bg-jade/10 text-jade'
+  if (tone === 'red') return 'border-red/50 bg-red/10 text-red'
+  return 'border-line text-muted'
+}
+
+/** 悬停提示：把型号、口径、置信度和「未计入评分」的原因都摊开。 */
+export function retailTitle(item: ItemRow): string {
+  const info = retailInfoOf(item)
+  if (!info) return ''
+  const bits = [`一手价 ${fmtRetail(info.price)}`]
+  if (info.model) bits.push(info.model)
+  if (info.basis) bits.push(info.basis)
+  bits.push('折扣按当前标价复算')
+  if (info.source === 'basis') bits.push('价格取自口径文字')
+  if (info.source === 'web') bits.push('联网查价')
+  const confidence = item.llm?.retail_confidence
+  if (confidence) bits.push(`价格置信度 ${Math.round(confidence * 100)}%`)
+  if (!info.used) bits.push(info.note || '未计入评分')
+  return bits.join(' · ')
 }
 
 export function relativeText(price: number | null | undefined, median: number | null | undefined): string {

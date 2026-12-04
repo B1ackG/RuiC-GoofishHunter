@@ -130,6 +130,26 @@ export interface LlmResult {
   verdict?: 'buy' | 'watch' | 'skip' | string
   confidence?: number
   ai_score?: number | null
+  /** 一手折扣修正前的模型原始分 */
+  ai_score_base?: number | null
+  /** 模型认出的型号（品牌+系列+代数+存储配置） */
+  product_model?: string | null
+  product_model_confidence?: number | null
+  product_year?: number | null
+  /** 同配置全新整机参考价 */
+  retail_price?: number | null
+  retail_price_basis?: string
+  /** field = 模型直接填的数字；basis = 从口径文字里兜底提取；web = 联网查价 */
+  retail_price_source?: 'field' | 'basis' | 'web' | 'none' | string
+  retail_confidence?: number | null
+  /** 联网查价的最可靠结果链接 */
+  retail_price_url?: string
+  /** (一手价 - 现价) / 一手价；负值表示标价高于全新价 */
+  retail_discount_pct?: number | null
+  /** 一手折扣对 AI 分的修正，-6 ~ +6 */
+  retail_bonus?: number | null
+  retail_used?: boolean
+  retail_note?: string
   condition?: string
   image_findings?: string[]
   reply_analysis?: string
@@ -618,6 +638,7 @@ export function importLogin(name: string, path: string): Promise<ImportResult> {
 export type SettingsResult = SettingsPayload & {
   has_llm_key?: boolean
   has_telegram_token?: boolean
+  has_search_key?: boolean
 }
 
 export function getSettings(signal?: AbortSignal): Promise<SettingsResult> {

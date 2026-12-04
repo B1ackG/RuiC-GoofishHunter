@@ -33,8 +33,9 @@ from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo, Watc
 from hunter.notify import digest_text, format_alert, in_quiet_hours, send
 from hunter.scoring import llm
 from hunter.scoring import images as image_tools
+from hunter.scoring import retail, websearch
 from hunter.scoring.market import build_market
-from hunter.scoring.rules import score_item, search_text
+from hunter.scoring.rules import ACCESSORY_RE, score_item, search_text
 
 
 class Pipeline:
@@ -505,7 +506,7 @@ class Pipeline:
         extras = self._llm_context(item, int(watch.id) if watch and watch.id else 0, settings)
         extras["images"] = await self._llm_images(item, settings)
         extras.update(extra)
-        return await llm.adjudicate(
+        payload = await llm.adjudicate(
             title=item.get("title", ""),
             price=item.get("price"),
             detail=entry.get("detail"),
@@ -516,6 +517,81 @@ class Pipeline:
             criteria=(watch.ai_criteria if watch else "") or "",
             **extras,
         )
+        return await self._web_price_fallback(payload, item, settings)
+
+    async def _web_price_fallback(self, payload: Optional[dict], item: dict,
+                                  settings: dict) -> Optional[dict]:
+        """AI 没给出一手价时，用型号搜一次公开报价，再让模型提取价格。
+
+        只补价格，不改结论；搜索或提取失败一律保持原 payload。
+        """
+        if not payload or payload.get("error"):
+            return payload
+        # 已有高置信度价格就不重复查；低置信度的估价可以用联网结果覆盖
+        if payload.get("retail_price") and payload.get("retail_used", True):
+            return payload
+        if not websearch.enabled(settings):
+            return payload
+        model_name = str(payload.get("product_model") or "").strip()
+        if not model_name:
+            return payload
+        # 配件/非整机不套整机一手价，避免拿手机价去算保护壳的折扣
+        if ACCESSORY_RE.search(model_name) or ACCESSORY_RE.search(item.get("title") or ""):
+            return payload
+        query = websearch.build_query(model_name, item.get("title") or "")
+        if not query:
+            return payload
+        item_id = item.get("item_id") or ""
+        try:
+            results = await websearch.search(query, settings)
+        except Exception as exc:  # noqa: BLE001 - 查价失败不能挡复核
+            BUS.emit("warn", f"联网查价失败：{str(exc)[:120]}", item=item_id or None)
+            return payload
+        if not results:
+            BUS.emit("info", f"联网查价没搜到可用结果：{model_name[:30]}", item=item_id or None)
+            return payload
+        try:
+            found = await llm.extract_retail_price(
+                model_name=model_name,
+                title=item.get("title") or "",
+                price=item.get("price"),
+                results=results,
+                settings=settings,
+            )
+        except Exception as exc:  # noqa: BLE001
+            BUS.emit("warn", f"联网查价提取失败：{str(exc)[:120]}", item=item_id or None)
+            return payload
+        if not found or not found.get("retail_price"):
+            BUS.emit("info", f"联网查价没找到可靠价格：{model_name[:30]}", item=item_id or None)
+            return payload
+
+        info = retail.apply_external_price(
+            payload,
+            found["retail_price"],
+            found.get("retail_price_basis") or "",
+            found.get("retail_confidence") or 0.0,
+            item.get("price"),
+        )
+        if info.get("retail_price") is None:
+            return payload
+        payload.update(info)
+        payload["retail_price_url"] = found.get("source_url") or ""
+        base = payload.get("ai_score_base")
+        if base is None:
+            base = payload.get("ai_score")
+            if base is not None:
+                payload["ai_score_base"] = base
+        if base is not None:
+            bonus = info.get("retail_bonus") or 0
+            if bonus:
+                payload["ai_score"] = int(max(0, min(100, int(base) + bonus)))
+        BUS.emit(
+            "ok",
+            f"联网查价：{model_name[:30]} → {found['retail_price']:g} 元"
+            f"（{found.get('retail_price_basis') or '公开报价'}）",
+            item=item_id or None,
+        )
+        return payload
 
     def _score_dict(self, result: ScoreResult) -> dict:
         market = result.market or MarketStats()
