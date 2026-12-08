@@ -1,9 +1,14 @@
-"""闲鱼数据接口：搜索 / 详情 / 卖家主页。"""
+"""闲鱼数据接口：搜索 / 详情 / 卖家主页。
+
+每次真正打开页面前都会先扣一次预算（见 hunter/goofish/budget.py）：
+间隔决定「多快」，预算决定「一天一共多少」。配额用尽抛 BudgetExhausted，
+由调用方优雅收尾，不换路径继续打网关。
+"""
 from __future__ import annotations
 
 from typing import Optional
 
-from hunter.goofish import parsers
+from hunter.goofish import budget, parsers
 from hunter.goofish.query import SearchQuery
 from hunter.goofish.session import (
     SELLER_HEAD_API,
@@ -22,6 +27,7 @@ class GoofishAPI:
     async def search_page(self, query: SearchQuery, page: int = 1) -> list[ItemCard]:
         # 页面驱动：让闲鱼页面自己发搜索、我们只拦响应。
         # 前端改签名方式时直调会静默失效，这条路仍可用。
+        budget.reserve("search", self.account)
         payload = await self.hub.page_search(
             self.account,
             query.keyword,
@@ -32,6 +38,7 @@ class GoofishAPI:
         return parsers.parse_search_page(payload, page)
 
     async def detail(self, item_id: str) -> Optional[ItemDetail]:
+        budget.reserve("detail", self.account)
         payload = await self.hub.page_detail(self.account, str(item_id))
         if payload is None:
             # 页面没发出详情请求就当没有。直调 mtop 会稳定 TIMEOUT，
@@ -43,7 +50,9 @@ class GoofishAPI:
         """在售状态复核：只走页面驱动，带回原始返回码。
 
         拿不到响应就当作「这次判断不了」，下一轮再说。
+        复核和评分共用同一本详情页预算——都是「打开一个商品页」。
         """
+        budget.reserve("detail", self.account)
         payload = await self.hub.page_detail(self.account, str(item_id), wait_ms=15_000)
         if payload is None:
             return None, ""
@@ -51,6 +60,7 @@ class GoofishAPI:
         return parsers.parse_detail(payload), ret_text
 
     async def seller_head(self, seller_id: str) -> Optional[SellerInfo]:
+        budget.reserve("seller", self.account)
         payload = await self.hub.soft_call(self.account, SELLER_HEAD_API, {"userId": str(seller_id)})
         return parsers.parse_seller_head(payload) if payload else None
 

@@ -75,6 +75,11 @@ class Runtime:
     proxy: str
     # 命中风控后静默冷却多久（秒），期间不再打网关
     cooldown_sec: int
+    # 每日页面预算：风控看的是「一天打开多少页」，不是「每条间隔多久」。
+    # 间隔只决定节奏，预算才决定会不会越跑越危险。
+    daily_search_budget: int
+    daily_detail_budget: int
+    daily_seller_budget: int
 
     @classmethod
     def load(cls) -> "Runtime":
@@ -94,6 +99,9 @@ class Runtime:
             detail_ttl_hours=max(1, _env_int("HUNTER_DETAIL_TTL_HOURS", 24)),
             proxy=os.getenv("HUNTER_PROXY", "").strip(),
             cooldown_sec=max(60, _env_int("HUNTER_COOLDOWN", 900)),
+            daily_search_budget=max(1, _env_int("HUNTER_DAILY_SEARCH_BUDGET", 200)),
+            daily_detail_budget=max(1, _env_int("HUNTER_DAILY_DETAIL_BUDGET", 300)),
+            daily_seller_budget=max(1, _env_int("HUNTER_DAILY_SELLER_BUDGET", 40)),
         )
 
 

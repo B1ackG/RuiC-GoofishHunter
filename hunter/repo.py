@@ -264,10 +264,11 @@ def watch_update(watch_id: int, fields: dict[str, Any]) -> None:
 
 def watch_delete(watch_id: int) -> None:
     with db() as conn:
+        conn.execute("DELETE FROM score_queue WHERE watch_id = ?", (watch_id,))
         conn.execute("DELETE FROM watches WHERE id = ?", (watch_id,))
 
 
-_WATCH_ITEM_TABLES = ("scores", "snapshots", "alerts", "ai_followups")
+_WATCH_ITEM_TABLES = ("scores", "snapshots", "alerts", "ai_followups", "score_queue")
 
 
 def _chunks(values: list[str], size: int = 400) -> Iterable[list[str]]:
@@ -276,7 +277,7 @@ def _chunks(values: list[str], size: int = 400) -> Iterable[list[str]]:
 
 
 def _watch_item_ids(conn: Any, watch_id: int) -> set[str]:
-    """该关注下出现过的所有商品：评分、快照、告警、AI 对话任一路径都算。"""
+    """该关注下出现过的所有商品：评分、快照、告警、AI 对话、待评分队列任一路径都算。"""
     ids: set[str] = set()
     for table in _WATCH_ITEM_TABLES:
         ids.update(
@@ -338,7 +339,7 @@ def watch_items_summary(watch_id: int) -> dict[str, int]:
 def watch_items_delete(watch_id: int) -> dict[str, int]:
     """清空一个关注下保存的商品。
 
-    只删这个关注的评分/快照/告警/对话；商品如果还出现在别的关注里就保留，
+    只删这个关注的评分/快照/告警/对话/评分队列；商品如果还出现在别的关注里就保留，
     只有已经没有任何关注引用的商品才真正从 items 删除（连带聊天记录）。
     """
     with db() as conn:
@@ -1154,6 +1155,125 @@ def price_track(item_id: str, *, days: int = 60, max_points: int = 8) -> dict:
     }
 
 
+# --------------------------------------------------------------------------- 评分队列
+def queue_enqueue(watch_id: int, item_id: str, priority: int = 0) -> None:
+    """入队；已在队列里就刷新优先级并重新置为 pending。
+
+    只对「没评过分」或「刚降价/重上架」的条目调用，所以重新置 pending 是安全的；
+    enqueued_at 保留第一次入队的时间，同优先级下先来先做。
+    """
+    stamp = now_iso()
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO score_queue(item_id, watch_id, priority, state,
+                                       enqueued_at, updated_at)
+               VALUES (?, ?, ?, 'pending', ?, ?)
+               ON CONFLICT(item_id, watch_id) DO UPDATE SET
+                   priority = excluded.priority,
+                   state = 'pending',
+                   reason = '',
+                   updated_at = excluded.updated_at""",
+            (item_id, int(watch_id), int(priority), stamp, stamp),
+        )
+
+
+def queue_pick(watch_id: int, limit: int = 12) -> list[str]:
+    """按优先级取本轮要抓详情的条目。limit 是硬上限，不是建议值。"""
+    if limit <= 0:
+        return []
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT item_id FROM score_queue
+                WHERE watch_id = ? AND state = 'pending'
+                ORDER BY priority DESC, enqueued_at ASC
+                LIMIT ?""",
+            (watch_id, int(limit)),
+        ).fetchall()
+    return [row["item_id"] for row in rows]
+
+
+def queue_finish(watch_id: int, item_id: str, state: str = "done", reason: str = "") -> None:
+    with db() as conn:
+        conn.execute(
+            "UPDATE score_queue SET state = ?, reason = ?, updated_at = ? "
+            "WHERE item_id = ? AND watch_id = ?",
+            (state, reason, now_iso(), item_id, int(watch_id)),
+        )
+
+
+def queue_fail(watch_id: int, item_id: str, reason: str = "",
+               *, max_attempts: int = 3) -> str:
+    """失败的条目留在待办里重试，但连续三次抓不到就放弃。
+
+    没有上限的话，一条坏数据会永远排在队头，把每轮的详情额度吃掉一个。
+    """
+    with db() as conn:
+        row = conn.execute(
+            "SELECT attempts FROM score_queue WHERE item_id = ? AND watch_id = ?",
+            (item_id, int(watch_id)),
+        ).fetchone()
+        attempts = int((row["attempts"] if row else 0) or 0) + 1
+        state = "skipped" if attempts >= max_attempts else "pending"
+        conn.execute(
+            "UPDATE score_queue SET attempts = ?, state = ?, reason = ?, updated_at = ? "
+            "WHERE item_id = ? AND watch_id = ?",
+            (attempts, state, (reason or "")[:300], now_iso(), item_id, int(watch_id)),
+        )
+    return state
+
+
+def queue_prune(watch_id: int, keep_ids: Iterable[str],
+                reason: str = "已不在搜索结果里") -> int:
+    """本轮搜索结果里已经不存在的条目不再排队。
+
+    它们要么下架了、要么掉出翻页范围；留着只会让它们永远占着队头，
+    每轮都拿一次额度去抓一个已经不存在的商品。
+    """
+    keep = set(keep_ids)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT item_id FROM score_queue WHERE watch_id = ? AND state = 'pending'",
+            (int(watch_id),),
+        ).fetchall()
+        stale = [row["item_id"] for row in rows if row["item_id"] not in keep]
+        for chunk in _chunks(stale):
+            placeholders = ",".join("?" * len(chunk))
+            conn.execute(
+                f"UPDATE score_queue SET state = 'skipped', reason = ?, updated_at = ? "
+                f"WHERE watch_id = ? AND item_id IN ({placeholders})",
+                (reason, now_iso(), int(watch_id), *chunk),
+            )
+    return len(stale)
+
+
+def queue_counts(watch_id: int) -> dict[str, int]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT state, COUNT(*) AS n FROM score_queue WHERE watch_id = ? GROUP BY state",
+            (int(watch_id),),
+        ).fetchall()
+    return {row["state"]: int(row["n"]) for row in rows}
+
+
+def queue_exhausted_ids(watch_id: int, *, max_attempts: int = 3) -> set[str]:
+    """已经放弃的条目。入队时要跳过它们，否则「三次就放弃」会被下一轮推翻。"""
+    with db() as conn:
+        return {
+            row["item_id"]
+            for row in conn.execute(
+                "SELECT item_id FROM score_queue WHERE watch_id = ? AND state = 'skipped' "
+                "AND attempts >= ?",
+                (int(watch_id), int(max_attempts)),
+            )
+        }
+
+
+def queue_clear(watch_id: int) -> int:
+    with db() as conn:
+        cursor = conn.execute("DELETE FROM score_queue WHERE watch_id = ?", (int(watch_id),))
+        return int(cursor.rowcount or 0)
+
+
 # --------------------------------------------------------------------------- 评分
 def score_upsert(item_id: str, watch_id: int, result: ScoreResult) -> None:
     market = result.market or MarketStats()
@@ -1225,6 +1345,15 @@ def score_get(item_id: str, watch_id: int) -> Optional[dict]:
             "SELECT * FROM scores WHERE item_id = ? AND watch_id = ?", (item_id, watch_id)
         ).fetchone()
     return _decode_item(row) if row else None
+
+
+def score_ids(watch_id: int) -> set[str]:
+    """这个关注下已经评过分的商品。一次查完，别在循环里逐条查。"""
+    with db() as conn:
+        return {
+            row["item_id"]
+            for row in conn.execute("SELECT item_id FROM scores WHERE watch_id = ?", (watch_id,))
+        }
 
 
 def score_best_for_item(item_id: str) -> Optional[dict]:

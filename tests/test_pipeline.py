@@ -615,7 +615,7 @@ def test_defer_if_cooling_postpones_watch(fresh_db):
     assert datetime.fromisoformat(updated.next_run_at) > datetime.now() + timedelta(seconds=800)
 
 
-def test_detail_does_not_fall_back_to_mtop():
+def test_detail_does_not_fall_back_to_mtop(fresh_db):
     from hunter.goofish.api import GoofishAPI
 
     class Hub:
@@ -633,6 +633,165 @@ def test_detail_does_not_fall_back_to_mtop():
     result = asyncio.run(GoofishAPI(hub, "default").detail("1001"))
     assert result is None
     assert hub.direct == 0
+    # 打开页面前先记账：预算要能看见这次调用
+    from hunter.goofish import budget
+
+    assert budget.used_today("detail", "default") == 1
+
+
+def test_api_stops_at_detail_budget(fresh_db, monkeypatch):
+    from hunter.goofish import budget
+    from hunter.goofish.api import GoofishAPI
+    from hunter.goofish.errors import BudgetExhausted
+
+    monkeypatch.setattr(budget, "daily_limit", lambda kind, override=None: 1)
+
+    class Hub:
+        async def page_detail(self, account, item_id, wait_ms=30_000):
+            return None
+
+    api = GoofishAPI(Hub(), "default")
+    assert asyncio.run(api.detail("1")) is None
+    with pytest.raises(BudgetExhausted):
+        asyncio.run(api.detail("2"))
+
+
+# --------------------------------------------------------------------------- 评分队列
+def _cards(count, start=1000):
+    return [_card(str(start + index), 2200 + index) for index in range(count)]
+
+
+def test_score_all_caps_round_and_keeps_backlog(fresh_db):
+    """每轮只抓 per_round_details 条详情，剩下的排队，不一次性打几十个页面。"""
+    repo.settings_set({"per_round_details": "5"})
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    cards = _cards(12)
+    for card in cards:
+        repo.item_upsert_card(card)
+
+    api = FakeAPI(cards)
+    scored = asyncio.run(Pipeline(hub=FakeHub())._score_all(
+        api, watch, cards, {card.item_id for card in cards}, []))
+    assert api.detail_calls == 5
+    assert len(scored) == 5
+    assert repo.queue_counts(watch.id)["pending"] == 7
+    # 没轮到的条目不能先拿列表卡片凑一个分出来：没验证过的东西不该出现在推荐里
+    unscored = [card.item_id for card in cards if repo.score_get(card.item_id, watch.id) is None]
+    assert len(unscored) == 7
+
+    second = FakeAPI(cards)
+    asyncio.run(Pipeline(hub=FakeHub())._score_all(second, watch, cards, set(), []))
+    assert second.detail_calls == 5
+    assert repo.queue_counts(watch.id)["pending"] == 2
+
+
+def test_risk_does_not_catch_up_on_next_round(fresh_db):
+    """雪球的直接解药：冷却结束后的第一轮仍然只做 5 条，不是把积压一次补完。"""
+    from hunter.goofish.errors import RiskControl
+
+    repo.settings_set({"per_round_details": "5"})
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    cards = _cards(20)
+    for card in cards:
+        repo.item_upsert_card(card)
+
+    class RiskAPI(FakeAPI):
+        def __init__(self, cards):
+            super().__init__(cards)
+            self.calls = 0
+
+        async def detail(self, item_id):
+            self.calls += 1
+            if self.calls == 3:
+                raise RiskControl("RGV587")
+            return await super().detail(item_id)
+
+    api = RiskAPI(cards)
+    with pytest.raises(RiskControl):
+        asyncio.run(Pipeline(hub=FakeHub())._score_all(
+            api, watch, cards, {card.item_id for card in cards}, []))
+    assert api.calls == 3
+    # 已完成的 2 条离开队列，被打断的 1 条和没轮到的 17 条都还在排队
+    assert repo.queue_counts(watch.id)["pending"] == 18
+
+    after = FakeAPI(cards)
+    asyncio.run(Pipeline(hub=FakeHub())._score_all(after, watch, cards, set(), []))
+    assert after.detail_calls == 5
+
+
+def test_queue_priority_prefers_the_cheap_one(fresh_db):
+    from hunter.goofish import parsers
+
+    repo.settings_set({"per_round_details": "1"})
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    bucket = parsers.storage_bucket("16+512")
+    samples = [(1900.0, bucket), (2000.0, bucket), (2100.0, bucket), (2200.0, bucket)]
+    cheap, pricey = _card("cheap", 1500), _card("pricey", 2400)
+    for card in (cheap, pricey):
+        repo.item_upsert_card(card)
+
+    api = FakeAPI([cheap, pricey])
+    asyncio.run(Pipeline(hub=FakeHub())._score_all(
+        api, watch, [cheap, pricey], {"cheap", "pricey"}, samples))
+    assert api.detail_calls == 1
+    assert repo.score_get("cheap", watch.id) is not None
+    assert repo.score_get("pricey", watch.id) is None
+
+
+def test_queue_prunes_items_that_left_the_search_results(fresh_db):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    cards = _cards(3)
+    for card in cards:
+        repo.item_upsert_card(card)
+        repo.queue_enqueue(watch.id, card.item_id)
+
+    assert repo.queue_prune(watch.id, {cards[0].item_id}) == 2
+    assert repo.queue_pick(watch.id, limit=10) == [cards[0].item_id]
+    assert repo.queue_counts(watch.id) == {"pending": 1, "skipped": 2}
+
+
+def test_queue_fail_gives_up_after_three_attempts(fresh_db):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.queue_enqueue(watch.id, "1001")
+    assert repo.queue_fail(watch.id, "1001", "detail timeout") == "pending"
+    assert repo.queue_fail(watch.id, "1001", "detail timeout") == "pending"
+    assert repo.queue_fail(watch.id, "1001", "detail timeout") == "skipped"
+    # 放弃之后不该再占用每轮的详情额度
+    assert repo.queue_pick(watch.id, limit=10) == []
+
+
+def test_enqueue_skips_abandoned_item_until_price_drops(fresh_db):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    card = _card("1001", 2200)
+    repo.item_upsert_card(card)
+    repo.queue_enqueue(watch.id, "1001")
+    for _ in range(3):
+        repo.queue_fail(watch.id, "1001", "detail timeout")
+
+    pipeline = Pipeline(hub=FakeHub())
+    # 放弃就是放弃：下一轮不能偷偷把它放回来，否则「三次上限」是假的
+    assert pipeline._enqueue(watch, [card], set(), [], 4) == 0
+    # 但降价值得再看一眼
+    assert pipeline._enqueue(watch, [card], {"1001"}, [], 4) == 1
+
+
+def test_run_watch_reports_backlog_instead_of_scoring_everything(fresh_db, monkeypatch):
+    repo.settings_set({"per_round_details": "3", "status_check_budget": "0"})
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", pages=1,
+                                    interval_sec=300, notify=False))
+    for index, price in enumerate([2400, 2500, 2600, 2550]):
+        item_id = f"seed-{index}"
+        repo.item_upsert_card(_card(item_id, price))
+        repo.snapshot_add(item_id, watch.id, price, 1)
+
+    cards = _cards(6, start=2000)
+    pipeline = Pipeline(hub=FakeHub())
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: FakeAPI(cards))
+    result = asyncio.run(pipeline.run_watch(watch.id))
+    assert result["status"] == "ok"
+    assert result["scored"] == 3
+    assert result["deferred"] == 3
+    assert repo.queue_counts(watch.id)["pending"] == 3
 
 
 # --------------------------------------------------------------------------- 告警门控

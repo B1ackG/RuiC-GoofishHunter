@@ -20,7 +20,13 @@ from hunter.db import init_db
 from hunter.config import RUNTIME
 from hunter.goofish import parsers
 from hunter.goofish.api import GoofishAPI
-from hunter.goofish.errors import ApiError, ChatPageUnusable, LoginRequired, RiskControl
+from hunter.goofish.errors import (
+    ApiError,
+    BudgetExhausted,
+    ChatPageUnusable,
+    LoginRequired,
+    RiskControl,
+)
 
 
 def _is_cooldown_notice(exc: BaseException) -> bool:
@@ -74,7 +80,7 @@ class Pipeline:
         self._account_profiles_fetched[watch_id] = 0
         run_id = repo.run_start(watch_id)
         stats = {"found": 0, "new": 0, "scored": 0, "alerted": 0, "failed_detail": 0,
-                 "status_checked": 0, "gone": 0}
+                 "status_checked": 0, "gone": 0, "deferred": 0}
         BUS.emit("info", f"开始扫描「{watch.name}」：{search_text(watch.name, watch.keyword)}",
                  watch=watch.name, run=run_id)
 
@@ -98,6 +104,7 @@ class Pipeline:
                 fresh_ids = {card.item_id for card in fresh_cards}
                 scored = await self._score_all(api, watch, cards, fresh_ids, samples)
                 stats["scored"] = len(scored)
+                stats["deferred"] = repo.queue_counts(watch.id).get("pending", 0)
 
                 settings = repo.settings_all()
                 checked, gone = await self._sweep_status(api, watch, cards, settings)
@@ -117,7 +124,9 @@ class Pipeline:
                     pass
                 repo.run_finish(run_id, status="ok", stats_json=stats, **stats)
                 self._risk_clear(account)
-                BUS.emit("ok", f"「{watch.name}」完成：{len(scored)} 条已评分，{len(alerts)} 条推送", watch=watch.name)
+                tail = f"，{stats['deferred']} 条排队等下一轮" if stats["deferred"] else ""
+                BUS.emit("ok", f"「{watch.name}」完成：{len(scored)} 条已评分，{len(alerts)} 条推送{tail}",
+                         watch=watch.name)
                 return {"run_id": run_id, "status": "ok", **stats}
 
         except LoginRequired as exc:
@@ -230,7 +239,15 @@ class Pipeline:
         )
         collected, seen = [], set()
         for page in range(1, max(1, watch.pages) + 1):
-            cards = await api.search_page(query, page)
+            try:
+                cards = await api.search_page(query, page)
+            except BudgetExhausted as exc:
+                BUS.emit(
+                    "info",
+                    f"{exc}；本轮只用已抓到的 {len(collected)} 条继续",
+                    watch=watch.name,
+                )
+                break
             if not cards:
                 BUS.emit("info", f"第 {page} 页没有结果，停止翻页", watch=watch.name)
                 break
@@ -264,39 +281,71 @@ class Pipeline:
 
     async def _score_all(self, api: GoofishAPI, watch: Watch, cards: list,
                          fresh_ids: set[str], samples) -> list[dict]:
-        # 没评过分、或者本轮新上/降价的才需要重算；这样即使上一轮中断，下一轮也会补上
-        pending = [
-            card for card in cards
-            if card.item_id in fresh_ids or repo.score_get(card.item_id, watch.id) is None
-        ]
-        pending_ids = {card.item_id for card in pending}
-        cached = [card for card in cards if card.item_id not in pending_ids]
-        if not pending and not cached:
-            return []
+        """按「队列 + 单轮额度」消费待评分商品。
+
+        和以前最大的不同：本轮抓多少条详情由 `per_round_details` 决定，不是由积压量决定。
+        命中风控或预算用尽时，没做的那部分**留在队列里**，下一轮仍然按同样的额度继续，
+        所以不会出现「冷却结束后一次性补抓几十条、然后立刻再被风控」的雪球。
+        """
         settings = repo.settings_all()
         min_samples = int(settings.get("min_samples") or 4)
-        scored: list[dict] = []
+        per_round = max(1, int(settings.get("per_round_details") or 12))
+        by_id = {card.item_id: card for card in cards}
 
+        self._enqueue(watch, cards, fresh_ids, samples, min_samples)
+        if cards:
+            # 本轮一条都没抓到（搜索被预算截断、页面抽风）时不清队列：
+            # 那不是「商品下架了」，只是这一轮没看见它们。
+            repo.queue_prune(watch.id, by_id)
+        picked = [by_id[item_id] for item_id in repo.queue_pick(watch.id, limit=per_round)
+                  if item_id in by_id]
+        backlog = repo.queue_counts(watch.id).get("pending", 0) - len(picked)
+        if backlog > 0:
+            BUS.emit(
+                "info",
+                f"本轮抓 {len(picked)} 条详情（每轮上限 {per_round}），其余 {backlog} 条排队",
+                watch=watch.name,
+            )
+
+        scored: list[dict] = []
         # 详情必须串行：并发抓详情是之前撞风控的主要放大器。
         # 一旦命中风控/登录失效，立刻放弃剩余条目，别把一次失败放大成几十次。
-        for index, card in enumerate(pending):
+        for index, card in enumerate(picked):
             try:
                 result = await self._score_one(api, watch, card, samples, min_samples, settings)
             except (LoginRequired, RiskControl) as exc:
-                left = len(pending) - index - 1
+                left = len(picked) - index - 1
                 if left:
-                    BUS.emit("warn", f"命中风控，剩余 {left} 条本轮跳过，不再继续抓详情",
-                             watch=watch.name)
+                    BUS.emit(
+                        "warn",
+                        f"命中风控，本轮剩余 {left} 条跳过，进度留在队列里（下轮不会补抓）",
+                        watch=watch.name,
+                    )
                 raise exc
+            except BudgetExhausted as exc:
+                left = len(picked) - index
+                BUS.emit("info", f"{exc}，剩余 {left} 条留到下一天", watch=watch.name)
+                break
             except Exception as exc:  # noqa: BLE001
+                repo.queue_fail(watch.id, card.item_id, f"{type(exc).__name__}: {exc}")
                 BUS.emit("warn", f"评分失败：{exc}", watch=watch.name)
                 continue
             if result:
                 scored.append(result)
+                repo.queue_finish(watch.id, card.item_id, "done")
+            else:
+                # 已售/已下架/人工标过已售：没有重试的价值
+                repo.queue_finish(watch.id, card.item_id, "skipped", "本轮不需要评分")
 
-        # 已有评分的条目用库内缓存按新中位价重算，不抓详情、不打卖家主页
+        # 已有评分的条目用库内缓存按新中位价重算，不抓详情、不打卖家主页。
+        # 只认「已经评过分」的：本轮因为额度没轮到的条目仍然没有分数，
+        # 不能拿列表卡片上那几个字段硬算一个分出来（那会把没验证过的东西推给人）。
+        consumed = {card.item_id for card in picked}
+        cached = [card for card in cards if card.item_id not in consumed]
         refreshed = 0
         for card in cached:
+            if repo.score_get(card.item_id, watch.id) is None:
+                continue
             try:
                 result = await self._score_one(
                     api, watch, card, samples, min_samples, settings, allow_network=False,
@@ -318,6 +367,56 @@ class Pipeline:
         scored.sort(key=lambda entry: entry["score"]["score"], reverse=True)
         return scored
 
+    def _enqueue(self, watch: Watch, cards: list, fresh_ids: set[str],
+                 samples, min_samples: int) -> int:
+        """把「没评过分」和「本轮新上/降价」的条目放进队列，并算一个优先级。
+
+        优先级只用卡片字段，不联网：让有限的详情额度先花在「看起来最可能过线」的条目上。
+        已经放弃的条目（连续三次失败）不再入队，除非它降价了——降价值得再看一眼。
+        """
+        known = repo.score_ids(watch.id)
+        exhausted = repo.queue_exhausted_ids(watch.id)
+        queued = 0
+        for card in cards:
+            fresh = card.item_id in fresh_ids
+            if not fresh and card.item_id in known:
+                continue
+            if not fresh and card.item_id in exhausted:
+                continue
+            repo.queue_enqueue(
+                watch.id, card.item_id, self._queue_priority(card, samples, min_samples)
+            )
+            queued += 1
+        return queued
+
+    @staticmethod
+    def _queue_priority(card, samples, min_samples: int) -> int:
+        """0 为基准：明显低于同规格下四分位的、刚挂出来的排前面，明显偏贵的排后面。"""
+        priority = 0
+        price = getattr(card, "price", None)
+        spec = parsers.spec_from_text(getattr(card, "title", "") or "", "")
+        market = build_market(
+            samples, item_spec=parsers.storage_bucket(spec), min_samples=min_samples
+        )
+        if price and market.p25:
+            ratio = float(price) / float(market.p25)
+            if ratio <= 0.85:
+                priority += 40
+            elif ratio <= 0.95:
+                priority += 25
+            elif ratio <= 1.0:
+                priority += 10
+            else:
+                priority -= 15
+        hours = _hours_since(getattr(card, "publish_at", None))
+        if hours <= 6:
+            priority += 30
+        elif hours <= 24:
+            priority += 15
+        elif hours <= 72:
+            priority += 5
+        return priority
+
     async def _score_one(self, api, watch, card, samples, min_samples, settings,
                          *, allow_network: bool = True) -> Optional[dict]:
         item = repo.item_get(card.item_id)
@@ -333,7 +432,7 @@ class Pipeline:
                 and repo.item_needs_detail(item, RUNTIME.detail_ttl_hours)):
             try:
                 detail = await api.detail(card.item_id)
-            except (LoginRequired, RiskControl):
+            except (LoginRequired, RiskControl, BudgetExhausted):
                 raise
             except Exception as exc:  # noqa: BLE001
                 BUS.emit("warn", f"详情抓取失败 {card.item_id}：{exc}", watch=watch.name)
@@ -425,14 +524,18 @@ class Pipeline:
         if not allow_network:
             return seller
         # 卖家主页只补一次，且限制每轮条数，避免第一轮就把时间花在这上面
-        budget = int(settings.get("seller_head_budget") or 10)
+        head_budget = int(settings.get("seller_head_budget") or 10)
         run_budget = self._account_sellers_fetched.setdefault(watch.id or 0, 0)
-        if run_budget >= budget:
+        if run_budget >= head_budget:
             return seller
         try:
             head = await api.seller_head(seller_id)
         except (LoginRequired, RiskControl):
             raise
+        except BudgetExhausted:
+            # 卖家主页额度用完了：本轮后面的条目不再尝试，规则照样能算（卖家分按缺失处理）
+            self._account_sellers_fetched[watch.id or 0] = head_budget
+            return seller
         except Exception:  # noqa: BLE001
             return seller
         self._account_sellers_fetched[watch.id or 0] = run_budget + 1
@@ -674,7 +777,11 @@ class Pipeline:
 
         checked = gone = 0
         for _, row in candidates[:budget]:
-            reason = await self._probe_status(api, row["item_id"], row.get("title") or "")
+            try:
+                reason = await self._probe_status(api, row["item_id"], row.get("title") or "")
+            except BudgetExhausted as exc:
+                BUS.emit("info", f"{exc}，在售复核提前收工", watch=watch.name)
+                break
             checked += 1
             if reason:
                 gone += 1
@@ -694,7 +801,7 @@ class Pipeline:
     async def _probe_status(self, api: GoofishAPI, item_id: str, title: str = "") -> str:
         try:
             detail, ret = await api.detail_probe(item_id)
-        except (LoginRequired, RiskControl):
+        except (LoginRequired, RiskControl, BudgetExhausted):
             raise
         except ApiError as exc:
             reason = parsers.ret_gone(str(exc))
@@ -753,7 +860,13 @@ class Pipeline:
                 await self.hub.ensure_login(account)
                 api = GoofishAPI(self.hub, account)
                 for row in rows:
-                    reason = await self._probe_status(api, row["item_id"], row.get("title") or "")
+                    try:
+                        reason = await self._probe_status(
+                            api, row["item_id"], row.get("title") or ""
+                        )
+                    except BudgetExhausted as exc:
+                        BUS.emit("info", f"{exc}，复核提前收工，剩下的明天再说")
+                        break
                     checked += 1
                     if reason:
                         gone += 1

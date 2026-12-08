@@ -196,6 +196,32 @@ CREATE TABLE IF NOT EXISTS recheck_events (
 );
 CREATE INDEX IF NOT EXISTS idx_recheck_created ON recheck_events(created_at DESC);
 
+-- 页面访问预算：按账号 + 自然日记账。
+-- 风控看的是「一天打开了多少页」，不是「每条间隔多久」；间隔只决定节奏，预算决定总量。
+CREATE TABLE IF NOT EXISTS page_access (
+    day     TEXT NOT NULL,
+    account TEXT NOT NULL DEFAULT '',
+    kind    TEXT NOT NULL,               -- search | detail | seller
+    count   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, account, kind)
+);
+
+-- 评分队列：把「待评分」从每轮现算变成可断点的队列。
+-- 冷却恢复后也只按每轮额度继续，不会把积压一次性补回来（雪球的直接解药）。
+CREATE TABLE IF NOT EXISTS score_queue (
+    item_id     TEXT NOT NULL,
+    watch_id    INTEGER NOT NULL,
+    priority    INTEGER NOT NULL DEFAULT 0,
+    state       TEXT NOT NULL DEFAULT 'pending',   -- pending | done | skipped
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    reason      TEXT DEFAULT '',
+    enqueued_at TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (item_id, watch_id)
+);
+CREATE INDEX IF NOT EXISTS idx_queue_pick
+    ON score_queue(watch_id, state, priority DESC, enqueued_at);
+
 -- 卖家回复对话：用户把闲鱼聊天里的回复粘进来，AI 结合上下文重新判断
 CREATE TABLE IF NOT EXISTS ai_followups (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -259,6 +285,7 @@ DEFAULT_SETTINGS = {
     "search_max_results": "5",      # 每次搜几条结果（1-8）
     "digest_enabled": "1",
     "min_samples": "4",             # 市场统计最少样本数
+    "per_round_details": "12",      # 单轮最多抓几条详情（评分队列的每次消费额度）
     "status_check_budget": "8",     # 每轮最多复核多少条在售状态
     "status_check_ttl_hours": "12", # 同一条商品多久之后才重新复核
     "recheck_batch_limit": "15",    # 手动「复核在售」单批上限
@@ -565,3 +592,7 @@ def init_db() -> None:
                 "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value)
             )
         _migrate_search_provider(conn)
+        # 预算只关心今天，留两周足够排查「上周三为什么被风控」
+        conn.execute(
+            "DELETE FROM page_access WHERE day < date('now', '-14 day')"
+        )
