@@ -118,7 +118,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <span v-if="version" class="num ml-auto text-[10px] text-muted">v{{ version }}</span>
         </div>
         <p class="mt-1.5 truncate text-[10px] leading-4 text-muted" :title="health.data.value?.data_dir ?? ''">
-          {{ online ? dataDir : '先启动 hunter（127.0.0.1:7801）' }}
+          {{ online ? dataDir : '先启动 hunter（127.0.0.1:3000）' }}
         </p>
         <button
           type="button"

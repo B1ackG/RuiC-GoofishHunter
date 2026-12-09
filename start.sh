@@ -18,5 +18,5 @@ if [ ! -f webui/dist/index.html ]; then
   (cd webui && npm install --silent && npm run build)
 fi
 
-echo "==> 启动闲鱼猎手 http://127.0.0.1:${HUNTER_PORT:-7801}"
+echo "==> 启动闲鱼猎手 http://127.0.0.1:${HUNTER_PORT:-3000}"
 exec "$PY" -m hunter serve "$@"

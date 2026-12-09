@@ -1,14 +1,14 @@
 """UI 冒烟：逐个点导航和关键交互，确认不是「点了没反应」。
 
 用法：先起服务，然后
-    .venv/bin/python scripts/ui_smoke.py [http://127.0.0.1:7801]
+    .venv/bin/python scripts/ui_smoke.py [http://127.0.0.1:3000]
 """
 import asyncio
 import sys
 
 from playwright.async_api import async_playwright
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7801"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:3000"
 NAV = [("关注", "/watches"), ("商品库", "/items"), ("会话", "/chat"), ("运行", "/runs"), ("设置", "/settings"), ("概览", "/")]
 FAILURES: list[str] = []
 

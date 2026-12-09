@@ -63,7 +63,7 @@ python3 -m venv .venv
 # 4) 起 Web 界面（含定时调度）
 cd webui && npm install && npm run build && cd ..
 ./start.sh
-# → http://127.0.0.1:7801
+# → http://127.0.0.1:3000
 ```
 
 Windows 也可以点桌面图标一键开：双击「闲鱼猎手」，没在跑就后台拉起服务并打开网页；已经在跑则只打开网页。
@@ -194,7 +194,7 @@ AI 复核还会用「现价 vs 同配置全新一手价」的折扣率修正 `ai
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
-| `HUNTER_PORT` | `7801` | Web 端口（避开抖音服务占用的 8000） |
+| `HUNTER_PORT` | `3000` | Web 端口（避开抖音服务占用的 8000） |
 | `HUNTER_DATA_DIR` | `~/.ruic-goofish-hunter` | 数据库、登录态、日志 |
 | `HUNTER_HEADLESS` | `true` | 无头抓取（移动端仿真 + 页面预热）；设 `false` 仅用于调试 |
 | `HUNTER_MINIMIZE` | `true` | 有头调试时把窗口收进 Dock，不影响扫描 |
@@ -273,7 +273,7 @@ tail -f ~/.ruic-goofish-hunter/logs/service.log
 ./scripts/uninstall_service.sh
 ```
 
-后台服务默认监听 `127.0.0.1:7801`，浏览器界面随时打开看就行。
+后台服务默认监听 `127.0.0.1:3000`，浏览器界面随时打开看就行。
 
 ## 自检
 

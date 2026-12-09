@@ -254,7 +254,16 @@ async def patch_watch(watch_id: int, payload: WatchPatch):
 
 @app.delete("/api/watches/{watch_id}", status_code=204)
 async def delete_watch(watch_id: int):
-    repo.watch_delete(watch_id)
+    watch = repo.watch_get(watch_id)
+    if watch is None:
+        raise HTTPException(404, "关注不存在")
+    if PIPELINE.is_running() or PIPELINE.is_sweeping():
+        raise HTTPException(409, "正在扫描或复核，等这一轮结束再删除关注")
+    result = repo.watch_delete(watch_id)
+    detail = f"：{result['deleted_items']} 件独占商品已从商品库删除"
+    if result["kept_shared"]:
+        detail += f"，{result['kept_shared']} 件共享商品只移除本关注记录"
+    BUS.emit("warn", f"已删除关注「{watch.name}」{detail}", items_changed=True)
     return Response(status_code=204)
 
 

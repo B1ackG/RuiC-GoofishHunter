@@ -22,7 +22,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     })
   } catch (error) {
     if ((error as Error).name === 'AbortError') throw error
-    throw new ApiError('连不上本地服务：确认 hunter 已经在 127.0.0.1:7801 跑起来。', 0)
+    throw new ApiError('连不上本地服务：确认 hunter 已经在 127.0.0.1:3000 跑起来。', 0)
   }
 
   if (!response.ok) {

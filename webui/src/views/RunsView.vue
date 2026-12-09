@@ -491,7 +491,7 @@ onBeforeUnmount(() => {
 
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-2 text-[10px] text-muted">
         <span>只留最近 {{ MAX_LOGS }} 行；断线后 EventSource 自己重连。</span>
-        <span class="num">127.0.0.1:7801 /api/events</span>
+        <span class="num">127.0.0.1:3000 /api/events</span>
       </div>
     </section>
   </div>

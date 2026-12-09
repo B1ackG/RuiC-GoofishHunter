@@ -74,7 +74,7 @@ if [ "$loaded" != true ]; then
 fi
 launchctl kickstart -k "gui/$(id -u)/$LABEL"
 
-PORT="${HUNTER_PORT:-7801}"
+PORT="${HUNTER_PORT:-3000}"
 echo "已安装并启动：$LABEL"
 echo "  界面：http://127.0.0.1:$PORT"
 echo "  日志：$DATA/logs/service.log"

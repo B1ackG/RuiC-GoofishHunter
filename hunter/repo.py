@@ -262,10 +262,25 @@ def watch_update(watch_id: int, fields: dict[str, Any]) -> None:
             )
 
 
-def watch_delete(watch_id: int) -> None:
+def watch_delete(watch_id: int) -> dict[str, int]:
+    """删除关注，并同时清理该关注保存的商品。
+
+    共享商品只移除本关注记录；已经没有任何关注引用的商品连同聊天记录从商品库删除。
+    与 watch_items_delete 共用同一个事务内的清理逻辑，避免删了关注却留下孤儿商品。
+    """
     with db() as conn:
-        conn.execute("DELETE FROM score_queue WHERE watch_id = ?", (watch_id,))
-        conn.execute("DELETE FROM watches WHERE id = ?", (watch_id,))
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = _watch_items_cleanup(conn, watch_id)
+            cursor = conn.execute("DELETE FROM watches WHERE id = ?", (watch_id,))
+            if cursor.rowcount == 0:
+                conn.execute("ROLLBACK")
+                return {"deleted": 0, **result}
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return {"deleted": 1, **result}
 
 
 _WATCH_ITEM_TABLES = ("scores", "snapshots", "alerts", "ai_followups", "score_queue")
@@ -336,41 +351,50 @@ def watch_items_summary(watch_id: int) -> dict[str, int]:
     }
 
 
-def watch_items_delete(watch_id: int) -> dict[str, int]:
-    """清空一个关注下保存的商品。
+def _watch_items_cleanup(conn: Any, watch_id: int) -> dict[str, int]:
+    """事务内清理一个关注的商品关联；调用方负责 BEGIN / COMMIT。"""
+    ids = _watch_item_ids(conn, watch_id)
+    existing = _existing_item_ids(conn, ids)
+    links = 0
+    for table in _WATCH_ITEM_TABLES:
+        cursor = conn.execute(f"DELETE FROM {table} WHERE watch_id = ?", (watch_id,))
+        links += int(cursor.rowcount)
 
-    只删这个关注的评分/快照/告警/对话/评分队列；商品如果还出现在别的关注里就保留，
-    只有已经没有任何关注引用的商品才真正从 items 删除（连带聊天记录）。
-    """
-    with db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            ids = _watch_item_ids(conn, watch_id)
-            existing = _existing_item_ids(conn, ids)
-            links = 0
-            for table in _WATCH_ITEM_TABLES:
-                cursor = conn.execute(f"DELETE FROM {table} WHERE watch_id = ?", (watch_id,))
-                links += int(cursor.rowcount)
-
-            still_referenced = _referenced_item_ids(conn, existing)
-            orphans = sorted(existing - still_referenced)
-            for chunk in _chunks(orphans):
-                placeholders = ",".join("?" * len(chunk))
-                conn.execute(
-                    f"DELETE FROM messages WHERE item_id IN ({placeholders})", chunk
-                )
-                conn.execute(
-                    f"DELETE FROM items WHERE item_id IN ({placeholders})", chunk
-                )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+    still_referenced = _referenced_item_ids(conn, existing)
+    orphans = sorted(existing - still_referenced)
+    for chunk in _chunks(orphans):
+        placeholders = ",".join("?" * len(chunk))
+        conn.execute(
+            f"DELETE FROM messages WHERE item_id IN ({placeholders})", chunk
+        )
+        conn.execute(
+            f"DELETE FROM chat_messages WHERE item_id IN ({placeholders})", chunk
+        )
+        conn.execute(
+            f"DELETE FROM items WHERE item_id IN ({placeholders})", chunk
+        )
     return {
         "deleted_items": len(orphans),
         "deleted_links": links,
         "kept_shared": len(existing) - len(orphans),
     }
+
+
+def watch_items_delete(watch_id: int) -> dict[str, int]:
+    """清空一个关注下保存的商品。
+
+    只删这个关注的评分/快照/告警/对话/评分队列；商品如果还出现在别的关注里就保留，
+    只有已经没有任何关注引用的商品才真正从 items 删除（连同聊天记录）。
+    """
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = _watch_items_cleanup(conn, watch_id)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return result
 
 
 def watch_items_prune_unmatched(watch_id: int, attributes: str) -> dict[str, int]:
@@ -431,6 +455,9 @@ def watch_items_prune_unmatched(watch_id: int, attributes: str) -> dict[str, int
                 placeholders = ",".join("?" * len(chunk))
                 conn.execute(
                     f"DELETE FROM messages WHERE item_id IN ({placeholders})", chunk
+                )
+                conn.execute(
+                    f"DELETE FROM chat_messages WHERE item_id IN ({placeholders})", chunk
                 )
                 conn.execute(
                     f"DELETE FROM items WHERE item_id IN ({placeholders})", chunk

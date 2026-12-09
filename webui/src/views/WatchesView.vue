@@ -129,9 +129,19 @@ async function startRun(watch: Watch): Promise<void> {
 async function removeWatch(watch: Watch): Promise<void> {
   busy.value = { ...busy.value, [watch.id]: true }
   try {
+    // 先取一份数量用于回执；读不到也不阻塞删除。
+    let summary: { exclusive: number; shared: number } | null = null
+    try {
+      summary = await getWatchItemsSummary(watch.id)
+    } catch {
+      summary = null
+    }
     await deleteWatch(watch.id)
     confirmDelete.value = null
-    toast.success(`已删除「${watch.name}」，抓到的商品仍在商品库`)
+    const detail = summary && summary.exclusive + summary.shared > 0
+      ? `：清理 ${summary.exclusive} 件独占商品${summary.shared ? `，${summary.shared} 件共享商品只移除本关注记录` : ''}`
+      : '，该关注保存的商品已一并清理'
+    toast.success(`已删除「${watch.name}」${detail}`)
     await reloadWatches()
   } catch (problem) {
     toast.error(problem instanceof Error ? problem.message : '删除没成功，再试一次。')
@@ -347,7 +357,7 @@ onMounted(() => {
                         :disabled="busy[watch.id]"
                         @click="removeWatch(watch)"
                       >
-                        删除
+                        删除并清理
                       </button>
                       <button type="button" class="btn btn-quiet btn-sm rounded-full" @click="confirmDelete = null">
                         取消
@@ -386,8 +396,8 @@ onMounted(() => {
                       <button
                         type="button"
                         class="iconbtn h-8 w-8"
-                        title="删除关注"
-                        :aria-label="`删除 ${watch.name}`"
+                        title="删除关注（同时清理该关注保存的商品）"
+                        :aria-label="`删除并清理 ${watch.name}`"
                         @click="confirmDelete = watch.id"
                       >
                         <Icon name="trash" :size="13" />

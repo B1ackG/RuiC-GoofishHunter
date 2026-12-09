@@ -86,7 +86,8 @@ class Runtime:
         channel = os.getenv("HUNTER_BROWSER_CHANNEL", "msedge").strip() or "msedge"
         return cls(
             host=os.getenv("HUNTER_HOST", "127.0.0.1"),
-            port=_env_int("HUNTER_PORT", 7801),
+            # 沙箱部署时平台通过 PORT 注入公共端口；本机未设置时沿用 HUNTER_PORT/3000。
+            port=_env_int("PORT", _env_int("HUNTER_PORT", 3000)),
             # 无头是默认：配合移动端仿真 + 页面自带请求预热，不需要任何可见窗口。
             # （网关头一次会以 TIMEOUT 拒绝冷启动的 mtop 直调，预热一次后放行，见 session.py）
             headless=_env_bool("HUNTER_HEADLESS", True),

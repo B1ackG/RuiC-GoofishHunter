@@ -364,6 +364,37 @@ def test_watch_items_clear_keeps_shared_items(fresh_db):
         ).fetchone()[0] == 1
 
 
+def test_watch_delete_clears_items_and_keeps_shared(fresh_db):
+    w1 = _watch("a")
+    w2 = _watch("b")
+    repo.item_upsert_card(_card("only-a", 2400))
+    repo.item_upsert_card(_card("shared", 2500))
+    repo.score_upsert("only-a", w1.id, ScoreResult(score=80, verdict="值得看"))
+    repo.score_upsert("shared", w1.id, ScoreResult(score=70, verdict="观望"))
+    repo.score_upsert("shared", w2.id, ScoreResult(score=90, verdict="强烈推荐"))
+    repo.snapshot_add("only-a", w1.id, 2400, 1)
+    repo.snapshot_add("shared", w1.id, 2500, 1)
+    repo.snapshot_add("shared", w2.id, 2500, 1)
+
+    result = repo.watch_delete(w1.id)
+    assert result["deleted"] == 1
+    assert result["deleted_items"] == 1
+    assert result["kept_shared"] == 1
+    assert result["deleted_links"] >= 3
+    assert repo.watch_get(w1.id) is None
+    assert repo.item_get("only-a") is None
+    assert repo.item_get("shared") is not None
+    assert repo.score_get("shared", w1.id) is None
+    assert repo.score_get("shared", w2.id)["score"] == 90
+    with repo.db() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM snapshots WHERE watch_id = ?", (w1.id,)
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM snapshots WHERE watch_id = ?", (w2.id,)
+        ).fetchone()[0] == 1
+
+
 def test_watch_items_clear_handles_empty_watch(fresh_db):
     watch = _watch()
     assert repo.watch_items_summary(watch.id) == {"items": 0, "exclusive": 0, "shared": 0}
