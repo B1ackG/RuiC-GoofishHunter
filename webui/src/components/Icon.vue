@@ -47,6 +47,7 @@ const paths: Record<string, string> = {
   arrowRight: '<path d="M4 12h15"/><path d="m13 6 6 6-6 6"/>',
   dot: '<circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/>',
   send: '<path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4V5Z"/><path d="M8 9h8M8 12.5h5"/>',
 }
 </script>
 

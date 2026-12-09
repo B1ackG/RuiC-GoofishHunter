@@ -22,6 +22,7 @@ from hunter.goofish.query import SearchQuery
 from hunter.goofish.session import BrowserHub
 from hunter.logbus import BUS
 from hunter.login import check_login, interactive_login
+from hunter.messaging import generate_greeting
 from hunter.models import Watch, now_iso
 from hunter.pipeline import Pipeline
 from hunter.scheduler import Scheduler
@@ -108,6 +109,22 @@ class ContactIn(BaseModel):
     watch_id: Optional[int] = None
 
 
+class ChatSuggestIn(BaseModel):
+    item_id: str = Field(min_length=1, max_length=80)
+
+
+class ChatReplyIn(BaseModel):
+    item_id: str = Field(min_length=1, max_length=80)
+    text: str = Field(min_length=1, max_length=2000)
+    suggestion_id: Optional[int] = None
+    request_id: str = Field(default="", max_length=64)
+    watch_id: Optional[int] = None
+
+
+class ChatReadIn(BaseModel):
+    item_id: str = Field(default="", max_length=80)
+
+
 class ReviewIn(BaseModel):
     item_ids: list[str] = Field(default_factory=list, max_length=200)
     limit: int = Field(default=8, ge=1, le=12)
@@ -141,6 +158,8 @@ async def health():
         "headless": RUNTIME.headless,
         "browser": RUNTIME.browser_channel,
         "contact": repo.settings_get("contact_enabled", "0") == "1",
+        "chat_monitor": repo.settings_get("chat_monitor_enabled", "1") == "1",
+        "chat_unseen": repo.chat_unseen_count(),
         "prompt_version": llm.PROMPT_VERSION,
     }
 
@@ -393,6 +412,7 @@ async def get_item(item_id: str, watch_id: Optional[int] = None):
         "snapshots": repo.snapshot_series(item_id),
         "seller": seller,
         "messages": repo.messages_for_item(item_id, limit=5),
+        "chat": repo.chat_messages_for_item(item_id, limit=60),
         "market": market,
         "price_track": repo.price_track(item_id),
         "competitors": competitors,
@@ -473,6 +493,111 @@ async def item_contact(item_id: str, payload: ContactIn):
         CONTACT_STATUS.get(result.get("code") or "timeout", 502),
         result.get("error") or "发送失败",
     )
+
+
+# --------------------------------------------------------------------------- 会话（监听 + AI 建议）
+@app.get("/api/chat/conversations")
+async def chat_conversations(limit: int = Query(default=50, ge=1, le=200)):
+    rows = repo.chat_conversations(limit=limit)
+    return {
+        "items": rows,
+        "unseen": repo.chat_unseen_count(),
+        "monitor_enabled": repo.settings_get("chat_monitor_enabled", "1") == "1",
+        "auto_suggest": repo.settings_get("chat_auto_reply_enabled", "0") == "1",
+        "contact_enabled": repo.settings_get("contact_enabled", "0") == "1",
+        "auto_send_enabled": repo.settings_get("chat_auto_send_enabled", "0") == "1",
+    }
+
+
+@app.get("/api/chat/messages")
+async def chat_messages(item_id: str = Query(min_length=1), limit: int = Query(default=60, ge=1, le=200)):
+    item = repo.item_get(item_id)
+    if item is None:
+        raise HTTPException(404, "商品不存在")
+    return {
+        "item": item,
+        "messages": repo.chat_messages_for_item(item_id, limit=limit),
+        "audit": repo.messages_for_item(item_id, limit=10),
+    }
+
+
+@app.post("/api/chat/mark-read")
+async def chat_mark_read(payload: ChatReadIn):
+    repo.chat_mark_read(payload.item_id)
+    return {"ok": True, "unseen": repo.chat_unseen_count()}
+
+
+@app.post("/api/chat/suggest")
+async def chat_suggest(payload: ChatSuggestIn):
+    """给某个会话生成一条 AI 回复建议草稿（只读，不发送）。"""
+    item = repo.item_get(payload.item_id)
+    if item is None:
+        raise HTTPException(404, "商品不存在")
+    # 复用批量生成逻辑，但只针对这个 item：临时把 pending 过滤交给循环
+    # 这里直接实现单条，避免为了一个 item 把全库 pending 都处理一遍
+    from hunter.messaging import generate_reply_suggestion
+    settings = repo.settings_all()
+    history = repo.chat_messages_for_item(payload.item_id, limit=40)
+    conversation = PIPELINE.conversation_context(payload.item_id, limit=40)
+    text = await generate_reply_suggestion(item=item, conversation=conversation, settings=settings)
+    if not text:
+        raise HTTPException(502, "AI 没生成建议：检查 AI 是否已启用/Key 是否配置")
+    # 挂到最近一条未处理的卖家消息上；没有就直接挂 0
+    target = next((m for m in history if m.get("direction") == "seller"
+                   and m.get("role") == "observed"), None)
+    sid = repo.chat_message_add(
+        item_id=payload.item_id, seller_id=str(item.get("seller_id") or ""),
+        seller_nick=str(item.get("seller_nick") or ""), account="",
+        direction="me", role="suggestion", text=text, state="draft",
+        reply_to=target["id"] if target else None, model=settings.get("llm_model", ""),
+    )
+    if target:
+        repo.chat_mark_state(target["id"], "handled")
+    return {"ok": True, "suggestion_id": sid, "text": text}
+
+
+@app.post("/api/chat/reply")
+async def chat_reply(payload: ChatReplyIn):
+    """把用户采纳/编辑后的建议真正发给卖家（写操作，仍受 contact_enabled 控制）。"""
+    if payload.suggestion_id:
+        repo.chat_suggestion_mark(payload.suggestion_id, "accepted")
+    result = await PIPELINE.send_message(
+        payload.item_id, payload.text, request_id=payload.request_id, watch_id=payload.watch_id
+    )
+    if result.get("ok"):
+        # 成功发送后，把该 item 的新消息标为已读
+        repo.chat_mark_read(payload.item_id)
+        return result
+    if result.get("code") == "unconfirmed":
+        return result
+    raise HTTPException(
+        CONTACT_STATUS.get(result.get("code") or "timeout", 502),
+        result.get("error") or "发送失败",
+    )
+
+
+@app.post("/api/chat/monitor/run")
+async def chat_monitor_run():
+    return await PIPELINE.monitor_replies()
+
+
+@app.post("/api/chat/auto-send/preview")
+async def chat_auto_send_preview(limit: int = Query(default=5, ge=1, le=20)):
+    """预览会向哪些商品发开场白，并生成话术；绝不发送。"""
+    settings = repo.settings_all()
+    min_score = PIPELINE._positive_int(settings.get("chat_auto_send_min_score"), 85)
+    require_buy = settings.get("chat_auto_send_require_buy", "1") == "1"
+    candidates = repo.auto_send_candidates(min_score, require_buy, limit)
+    out = []
+    for row in candidates:
+        text = await generate_greeting(item=row, score=row, settings=settings)
+        out.append({**row, "greeting": text})
+    return {"items": out, "count": len(out)}
+
+
+@app.post("/api/chat/auto-send/run")
+async def chat_auto_send_run():
+    return await PIPELINE.auto_send_greetings()
 
 
 # --------------------------------------------------------------------------- 卖家 / 运行

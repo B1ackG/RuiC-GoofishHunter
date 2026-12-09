@@ -48,6 +48,96 @@ SCROLL_JS = "window.scrollBy(0, Math.floor(Math.random() * 420) + 160)"
 # ---------------------------------------------------------------- 私信（唯一的写操作）
 CHAT_URL = "https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}"
 
+# 会话列表页（只读监听入口）
+IM_INBOX_URL = "https://www.goofish.com/im"
+
+# 会话列表：闲鱼 H5/桌面类名带哈希，走多套兜底选择器 + 结构推断。
+# 只读，不点任何东西；抓不到就返回空数组，由上层记一次页面失败。
+JS_EXTRACT_IM_LIST = r"""
+(() => {
+    const out = [];
+    const seen = new Set();
+    const pickText = (el, sels) => {
+        for (const s of sels) {
+            const n = el.querySelector(s);
+            if (n && n.textContent && n.textContent.trim()) return n.textContent.trim();
+        }
+        return '';
+    };
+    // 常见会话行：li / [role=listitem] / 带头像与昵称的锚点
+    const rows = Array.from(document.querySelectorAll(
+        'li[role=listitem], li[class*="conversation"], li[class*="session"], ' +
+        'div[role=listitem], a[class*="conversation-item"], [class*="chat-list"] li, ' +
+        '[class*="msg-list"] li, [class*="im-list"] li'
+    ));
+    for (const row of rows) {
+        try {
+            const nick = pickText(row, ['.name-text', '[class*="nick"]', '[class*="name"]', 'h3', 'h4']);
+            const last = pickText(row, ['.last-msg-text', '[class*="last-msg"]', '[class*="message"]', '[class*="desc"]']);
+            if (!nick && !last) continue;
+            // 从 href / data-* 里抠 userId、itemId
+            let userId = '', itemId = '';
+            const anchors = [row, ...Array.from(row.querySelectorAll('a[href]'))];
+            for (const a of anchors) {
+                const href = a.getAttribute && a.getAttribute('href') || '';
+                const mUser = href.match(/peerUserId=(\d+)/) || href.match(/userId=(\d+)/);
+                const mItem = href.match(/itemId=(\d+)/);
+                if (mUser && !userId) userId = mUser[1];
+                if (mItem && !itemId) itemId = mItem[1];
+            }
+            for (const attr of ['data-user-id', 'data-peer-user-id', 'data-seller-id']) {
+                if (!userId) userId = row.getAttribute(attr) || '';
+            }
+            const unreadEl = row.querySelector('[class*="unread"], [class*="badge"], [class*="dot"]');
+            const unread = unreadEl && (unreadEl.textContent || '').trim();
+            const key = (userId || itemId || nick) + '|' + last.slice(0, 20);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({
+                nick: nick.slice(0, 60),
+                last_message: last.slice(0, 300),
+                seller_id: userId,
+                item_id: itemId,
+                unread: /^\d+$/.test(unread || '') ? parseInt(unread, 10) : (unread ? 1 : 0),
+                ts: Date.now()
+            });
+        } catch (e) {}
+    }
+    return JSON.stringify(out);
+})()
+"""
+
+# 单个会话的完整消息：打开 im?itemId=&peerUserId= 后抓气泡
+JS_EXTRACT_IM_MESSAGES = r"""
+(() => {
+    const out = [];
+    const bubbles = Array.from(document.querySelectorAll(
+        '[class*="msg-item"], [class*="message-item"], [class*="bubble"], ' +
+        '[class*="chat-message"], [class*="self"], [class*="other"]'
+    ));
+    for (const el of bubbles) {
+        try {
+            const text = (el.innerText || el.textContent || '').trim();
+            if (!text || text.length > 500) continue;
+            const cls = String(el.className || '').toLowerCase();
+            const isMe = /self|mine|outgoing|my-|right/.test(cls);
+            const isBubble = /msg|message|bubble|chat/.test(cls);
+            if (!isBubble && !isMe) continue;
+            out.push({direction: isMe ? 'me' : 'seller', text: text.slice(0, 400)});
+        } catch (e) {}
+    }
+    if (!out.length) {
+        // 兜底：整页文本按行切，前面带「我」的算我方
+        const body = (document.body && document.body.innerText || '').split('\n');
+        for (const line of body) {
+            const t = line.trim();
+            if (t && t.length <= 300) out.push({direction: 'seller', text: t});
+        }
+    }
+    return JSON.stringify(out.slice(-80));
+})()
+"""
+
 # 会话页输入框：桌面 IM 与移动端 H5 的形态不一样，按顺序试
 CHAT_INPUT_SELECTORS = (
     "textarea[placeholder*='说点什么']",
@@ -1066,6 +1156,79 @@ class BrowserHub:
             if switched:
                 # 临时切过桌面窗：用完立刻回滚，别让后续扫描静默跑在桌面 UA 上
                 await self.restart(account)
+
+    # ------------------------------------------------------------------ 会话监听（只读）
+    async def read_im_inbox(self, account: str) -> list[dict]:
+        """打开会话列表页并抓取会话概览。只读：只导航、只 evaluate，绝不点击发送。
+
+        返回 [{nick, last_message, seller_id, item_id, unread}]。
+        风控/登录墙抛出对应异常；抓不到返回空列表，由上层记一次页面失败。
+        """
+        remaining = self.cooldown_remaining(account)
+        if remaining > 0:
+            raise RiskControl(f"风控冷却中，还需约 {int(remaining // 60) + 1} 分钟")
+        state = await self.login_state(account)
+        if not state.get("logged_in"):
+            await self.goto_home(account)
+            state = await self.login_state(account)
+            if not state.get("logged_in"):
+                raise LoginRequired(state.get("detail") or "登录态已失效")
+
+        ctx = await self.context(account)
+        page = await ctx.new_page()
+        try:
+            await page.goto(IM_INBOX_URL, wait_until="domcontentloaded", timeout=45_000)
+            await asyncio.sleep(random.uniform(2.0, 3.5))
+            if "passport" in page.url or "/login" in page.url:
+                raise LoginRequired("会话列表页被跳转到登录，登录态已失效")
+            await self._detect_chat_wall(account, page)
+            raw = await page.evaluate(JS_EXTRACT_IM_LIST)
+            if not raw:
+                return []
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+            except (json.JSONDecodeError, TypeError):
+                return []
+            return data if isinstance(data, list) else []
+        finally:
+            try:
+                await page.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def read_im_conversation(self, account: str, item_id: str, seller_id: str) -> list[dict]:
+        """打开某个会话页并抓取消息气泡。只读，不填字不发送。
+
+        返回 [{direction: seller|me, text}]，最多 80 条。
+        """
+        state = await self.login_state(account)
+        if not state.get("logged_in"):
+            await self.goto_home(account)
+            state = await self.login_state(account)
+            if not state.get("logged_in"):
+                raise LoginRequired(state.get("detail") or "登录态已失效")
+        ctx = await self.context(account)
+        page = await ctx.new_page()
+        url = CHAT_URL.format(item_id=item_id, seller_id=seller_id)
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            await asyncio.sleep(random.uniform(1.5, 2.8))
+            if "passport" in page.url or "/login" in page.url:
+                raise LoginRequired("会话页被跳转到登录，登录态已失效")
+            await self._detect_chat_wall(account, page)
+            raw = await page.evaluate(JS_EXTRACT_IM_MESSAGES)
+            if not raw:
+                return []
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+            except (json.JSONDecodeError, TypeError):
+                return []
+            return data if isinstance(data, list) else []
+        finally:
+            try:
+                await page.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     async def save_state(self, account: str) -> Path:
         ctx = await self.context(account)

@@ -108,7 +108,7 @@
 
 `GET /api/items/{item_id}?watch_id=1` →
 `{"item": {...}, "scores": [...], "selected_score": {...}, "snapshots": [...], "seller": {...},
-"messages": [...], "followups": [...], "market": {...}, "price_track": {...},
+"messages": [...], "chat": [...], "followups": [...], "market": {...}, "price_track": {...},
 "competitors": [...], "prompt_version": "hunter-adj-5"}`
 
 - `selected_score`：传 `watch_id` 时取该关注下的评分；该关注没给这条打过分则为 `null`
@@ -177,7 +177,29 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 - 成功返回 `{"ok": true, "message": {...}}`；重复 `request_id` 返回 `duplicate: true`，不重复发送。
 
 `GET /api/items/{item_id}` 附带 `messages`：该商品最近 5 条发送记录
-（`status = sent|unconfirmed|failed|blocked`、`reason`、`created_at` 等）。
+（`status = sent|unconfirmed|failed|blocked`、`reason`、`created_at` 等）；
+另带 `chat`：最近 60 条监听到的消息与 AI 建议草稿。
+
+## 会话（监听 / AI 建议 / 自动发送）
+
+- `GET /api/chat/conversations?limit=50` →
+  `{"items": [{item_id, seller_id, seller_nick, title, link, last_at, last_text, last_direction,
+  new_count, contacted}], "unseen": 3, "monitor_enabled": true, "auto_suggest": false,
+  "contact_enabled": false, "auto_send_enabled": false}`
+- `GET /api/chat/messages?item_id=...&limit=60` →
+  `{"item": {...}, "messages": [{id, item_id, seller_id, seller_nick, account, direction,
+  role, text, state, reply_to, model, created_at, raw}], "audit": [...]}`
+- `POST /api/chat/mark-read` body `{"item_id": "..."}`（空字符串表示全部已读）→
+  `{"ok": true, "unseen": 0}`
+- `POST /api/chat/suggest` body `{"item_id": "..."}` →
+  `{"ok": true, "suggestion_id": 12, "text": "..."}`；只生成草稿，不发送。AI 未配置/失败返回 502。
+- `POST /api/chat/reply` body `{"item_id", "text", "suggestion_id", "request_id", "watch_id"}` →
+  复用 `contact` 的发送链路与错误码，仍受 `contact_enabled` 控制；成功后把该商品新回复标为已读。
+- `POST /api/chat/monitor/run` → 立即触发一轮只读监听，返回
+  `{"inbox": 5, "conversations": 3, "new": 1, "failed": 0}` 或 `{"skipped": true, "reason": "..."}`。
+- `POST /api/chat/auto-send/preview?limit=5` → 预览自动发送候选与 AI 开场白，**绝不发送**：
+  `{"items": [{item_id, title, price, seller_id, score, llm_verdict, greeting}], "count": 3}`。
+- `POST /api/chat/auto-send/run` → 手动触发一轮自动发送（每轮最多 1 条，仍受总开关/额度/风控约束）。
 
 `POST /api/items/review` body `{"item_ids": ["1094..."], "limit": 8}`
 
@@ -209,7 +231,7 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 - `recheck_batch_limit="15"` / `recheck_daily_budget="60"`：手动复核单批与每日额度
 - `PUT /api/settings` body `{"values": {...}}`
 - `GET /api/sellers/{seller_id}`
-- `GET /api/health` → 另含 `pid`、`restarting`
+- `GET /api/health` → 另含 `pid`、`restarting`、`contact`、`chat_monitor`、`chat_unseen`
 - `POST /api/system/restart` → `{"ok": true, "restarting": true}`，关掉当前进程再拉起新的 `hunter serve`（改过 Python 后用这个）
 
 ## 实时日志

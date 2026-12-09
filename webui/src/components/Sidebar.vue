@@ -10,6 +10,7 @@ const nav = [
   { to: '/', label: '概览', icon: 'ledger' },
   { to: '/watches', label: '关注', icon: 'target' },
   { to: '/items', label: '商品库', icon: 'box' },
+  { to: '/chat', label: '会话', icon: 'chat' },
   { to: '/runs', label: '运行', icon: 'pulse' },
   { to: '/settings', label: '设置', icon: 'sliders' },
 ]
@@ -96,7 +97,15 @@ onBeforeUnmount(() => window.clearInterval(timer))
             class="transition-colors duration-[180ms]"
             :class="isActive ? 'text-red' : 'text-grey group-hover:text-ink-2'"
           />
-          <span>{{ item.label }}</span>
+          <span class="flex items-center gap-1.5">
+            {{ item.label }}
+            <span
+              v-if="item.to === '/chat' && (health.data.value?.chat_unseen ?? 0) > 0"
+              class="num inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red px-1 text-[9px] font-semibold text-white"
+            >
+              {{ health.data.value?.chat_unseen }}
+            </span>
+          </span>
         </a>
       </RouterLink>
     </nav>

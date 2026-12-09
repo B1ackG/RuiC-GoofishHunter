@@ -1597,6 +1597,215 @@ def message_last_sent_at(account: str) -> Optional[str]:
     return row["created_at"] if row else None
 
 
+# --------------------------------------------------------------------------- 会话消息（监听 + AI 建议）
+def _decode_chat(row: Any) -> dict:
+    data = dict(row)
+    try:
+        data["raw"] = json.loads(data.get("raw_json") or "{}")
+    except json.JSONDecodeError:
+        data["raw"] = {}
+    return data
+
+
+def chat_message_add(
+    *,
+    item_id: str = "",
+    seller_id: str = "",
+    seller_nick: str = "",
+    account: str = "",
+    direction: str = "seller",
+    role: str = "observed",
+    text: str = "",
+    fingerprint: str = "",
+    state: str = "new",
+    reply_to: Optional[int] = None,
+    model: str = "",
+    raw: Optional[dict] = None,
+) -> Optional[int]:
+    """写一条会话消息。fingerprint 重复时返回 None（幂等去重）。"""
+    fp = (fingerprint or "").strip()
+    if not fp:
+        # 没给指纹时用内容兜底，避免同一条被重复提醒
+        import hashlib
+        fp = hashlib.sha1(
+            f"{item_id}|{seller_id}|{direction}|{role}|{reply_to or 0}|{(text or '').strip()}".encode("utf-8")
+        ).hexdigest()
+    with db() as conn:
+        cursor = conn.execute(
+            """INSERT INTO chat_messages(item_id, seller_id, seller_nick, account, direction,
+                    role, text, fingerprint, state, reply_to, model, raw_json, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(fingerprint) DO NOTHING""",
+            (
+                item_id, seller_id, seller_nick, account, direction, role, text,
+                fp, state, reply_to, model,
+                json.dumps(raw or {}, ensure_ascii=False), now_iso(),
+            ),
+        )
+        return int(cursor.lastrowid) if cursor.rowcount else None
+
+
+def chat_message_by_fingerprint(fp: str) -> Optional[dict]:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM chat_messages WHERE fingerprint = ?", (fp,)).fetchone()
+    return _decode_chat(row) if row else None
+
+
+def chat_messages_for_item(item_id: str, limit: int = 50) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM chat_messages WHERE item_id = ? ORDER BY id DESC LIMIT ?",
+            (item_id, max(1, limit)),
+        ).fetchall()
+    return [_decode_chat(row) for row in rows]
+
+
+def chat_pending_observed(limit: int = 50) -> list[dict]:
+    """待生成建议的新消息：卖家方向、observed、state=new。给 AI 建议循环用。"""
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT * FROM chat_messages
+                WHERE role = 'observed' AND direction = 'seller' AND state = 'new'
+                ORDER BY id ASC LIMIT ?""",
+            (max(1, limit),),
+        ).fetchall()
+    return [_decode_chat(row) for row in rows]
+
+
+def chat_has_suggestion_for(observed_id: int) -> bool:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM chat_messages WHERE role = 'suggestion' AND reply_to = ? LIMIT 1",
+            (observed_id,),
+        ).fetchone()
+    return row is not None
+
+
+def chat_mark_state(message_id: int, state: str) -> None:
+    with db() as conn:
+        conn.execute("UPDATE chat_messages SET state = ? WHERE id = ?", (state, message_id))
+
+
+def chat_mark_read(item_id: str = "") -> None:
+    """把新消息标成已读。item_id 为空时全部标已读。"""
+    with db() as conn:
+        if item_id:
+            conn.execute(
+                """UPDATE chat_messages SET state = 'seen'
+                    WHERE role = 'observed' AND state = 'new' AND item_id = ?""",
+                (item_id,),
+            )
+        else:
+            conn.execute(
+                """UPDATE chat_messages SET state = 'seen'
+                    WHERE role = 'observed' AND state = 'new'"""
+            )
+
+
+def chat_suggestion_mark(suggestion_id: int, state: str) -> None:
+    with db() as conn:
+        conn.execute(
+            "UPDATE chat_messages SET state = ? WHERE id = ? AND role = 'suggestion'",
+            (state, suggestion_id),
+        )
+
+
+def chat_mark_seen_before(cutoff_iso: str) -> None:
+    """把早于某时间的 new 消息标成 seen（避免每次重启都翻旧账）。"""
+    with db() as conn:
+        conn.execute(
+            """UPDATE chat_messages SET state = 'seen'
+                WHERE role = 'observed' AND state = 'new' AND created_at < ?""",
+            (cutoff_iso,),
+        )
+
+
+def chat_conversations(limit: int = 50, *, only_new: bool = False) -> list[dict]:
+    """按 (item_id, seller_id) 聚合的会话列表，给前端「会话」页用。
+
+    每个会话带最后一条消息、未处理数、是否已发过开场白。
+    """
+    where = "WHERE cm.direction = 'seller'" if only_new else ""
+    with db() as conn:
+        rows = conn.execute(
+            f"""SELECT cm.item_id, cm.seller_id,
+                       MAX(cm.seller_nick) AS seller_nick,
+                       MAX(i.title) AS title,
+                       MAX(i.link) AS link,
+                       MAX(cm.created_at) AS last_at,
+                       SUM(CASE WHEN cm.state = 'new' AND cm.role = 'observed' THEN 1 ELSE 0 END) AS new_count
+                FROM chat_messages cm
+                LEFT JOIN items i ON i.item_id = cm.item_id
+                {where}
+                GROUP BY cm.item_id, cm.seller_id
+                ORDER BY last_at DESC
+                LIMIT ?""",
+            (max(1, limit),),
+        ).fetchall()
+        out = []
+        for row in rows:
+            data = dict(row)
+            last = conn.execute(
+                """SELECT text, direction, role, created_at FROM chat_messages
+                    WHERE item_id = ? AND seller_id = ?
+                    ORDER BY id DESC LIMIT 1""",
+                (data["item_id"], data["seller_id"]),
+            ).fetchone()
+            data["last_text"] = last["text"] if last else ""
+            data["last_direction"] = last["direction"] if last else ""
+            sent = conn.execute(
+                """SELECT 1 FROM messages WHERE item_id = ? AND status = 'sent' LIMIT 1""",
+                (data["item_id"],),
+            ).fetchone()
+            data["contacted"] = bool(sent)
+            out.append(data)
+    return out
+
+
+def chat_unseen_count() -> int:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM chat_messages WHERE role = 'observed' AND state = 'new'"
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def auto_send_candidates(min_score: int, require_buy: bool, limit: int) -> list[dict]:
+    """挑自动发送候选：高分、在售、有数字卖家 ID、从没发过消息。"""
+    buy_clause = "AND s.llm_verdict = 'buy'" if require_buy else ""
+    with db() as conn:
+        rows = conn.execute(
+            f"""SELECT i.item_id, i.title, i.price, i.seller_id, i.seller_nick, i.desc,
+                       i.labels_json, s.score, s.llm_verdict, s.llm_json
+                FROM items i
+                JOIN scores s ON s.rowid = (
+                    SELECT s2.rowid FROM scores s2 WHERE s2.item_id = i.item_id
+                    ORDER BY s2.score DESC LIMIT 1
+                )
+                WHERE i.sold_at IS NULL
+                  AND i.seller_id GLOB '[0-9]*'
+                  AND s.score >= ?
+                  {buy_clause}
+                  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.item_id = i.item_id)
+                ORDER BY s.score DESC, i.last_seen_at DESC
+                LIMIT ?""",
+            (int(min_score), max(1, limit)),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def auto_send_count_since(since_iso: str) -> int:
+    """统计某时间点之后自动发送成功了几条（用 request_id 前缀区分）。"""
+    with db() as conn:
+        row = conn.execute(
+            """SELECT COUNT(*) AS n FROM messages
+                WHERE status = 'sent' AND created_at >= ?
+                  AND request_id LIKE 'auto:%'""",
+            (since_iso,),
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
 # --------------------------------------------------------------------------- 告警与运行
 def alert_exists(item_id: str, watch_id: int, price: Optional[float]) -> bool:
     """同一个商品同一个价格只推一次：分数微调不该重复打扰。"""

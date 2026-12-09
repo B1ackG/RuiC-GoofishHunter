@@ -9,7 +9,7 @@ import sys
 from playwright.async_api import async_playwright
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7801"
-NAV = [("关注", "/watches"), ("商品库", "/items"), ("运行", "/runs"), ("设置", "/settings"), ("概览", "/")]
+NAV = [("关注", "/watches"), ("商品库", "/items"), ("会话", "/chat"), ("运行", "/runs"), ("设置", "/settings"), ("概览", "/")]
 FAILURES: list[str] = []
 
 

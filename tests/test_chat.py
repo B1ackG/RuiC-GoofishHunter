@@ -1,0 +1,195 @@
+"""会话监听、AI 建议与自动开场白：全部用 FakeHub / mock，不启动浏览器。"""
+import asyncio
+
+import pytest
+
+from hunter import messaging, repo
+from hunter.models import ItemCard, MarketStats, ScoreResult, Watch
+from hunter.pipeline import Pipeline
+
+
+class FakeMonitorHub:
+    def __init__(self, inbox=None, conversations=None):
+        self.inbox = inbox or []
+        self.conversations = conversations or {}
+        self.sent = []
+        self.cooldowns = []
+
+    def session_lock(self, account):
+        return asyncio.Lock()
+
+    def cooldown_remaining(self, account):
+        return 0.0
+
+    def start_cooldown(self, account, seconds):
+        self.cooldowns.append((account, seconds))
+
+    async def read_im_inbox(self, account):
+        return self.inbox
+
+    async def read_im_conversation(self, account, item_id, seller_id):
+        return self.conversations.get(item_id, [])
+
+    async def send_chat(self, account, item_id, seller_id, text, **kwargs):
+        self.sent.append({"item_id": item_id, "seller_id": seller_id, "text": text, **kwargs})
+        return {"ok": True, "confirmed": True, "mode": "mobile", "selectors": {},
+                "url": f"https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}",
+                "screenshot": ""}
+
+
+def _item(item_id="1001", seller_id="9001", price=2200.0):
+    return ItemCard(item_id=item_id, title="vivo X200 Pro 16+512", price=price,
+                    price_display=f"¥{price:.0f}", seller_id=seller_id,
+                    seller_nick="小明", area="江苏")
+
+
+def _seed_scored_item(fresh_db, *, item_id="1001", seller_id="9001", score=90, verdict="buy"):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.item_upsert_card(_item(item_id=item_id, seller_id=seller_id))
+    repo.score_upsert(item_id, watch.id, ScoreResult(score=score, verdict="强烈推荐",
+                                                    market=MarketStats(count=5, median=2600)))
+    repo.score_set_llm(item_id, watch.id, {"verdict": verdict, "confidence": 0.8, "ai_score": score})
+    repo.account_ensure("default")
+    return watch.id
+
+
+def test_chat_message_dedup_and_conversation(fresh_db):
+    first = repo.chat_message_add(item_id="1001", seller_id="9001", seller_nick="小明",
+                                  direction="seller", role="observed", text="在吗",
+                                  fingerprint="same", state="new")
+    second = repo.chat_message_add(item_id="1001", seller_id="9001", seller_nick="小明",
+                                   direction="seller", role="observed", text="在吗",
+                                   fingerprint="same", state="new")
+    assert first is not None and second is None
+    assert repo.chat_unseen_count() == 1
+    convs = repo.chat_conversations()
+    assert len(convs) == 1
+    assert convs[0]["last_text"] == "在吗"
+    assert convs[0]["new_count"] == 1
+    repo.chat_mark_read("1001")
+    assert repo.chat_unseen_count() == 0
+
+
+def test_suggestion_fingerprint_distinguishes_reply_target(fresh_db):
+    a = repo.chat_message_add(item_id="1001", seller_id="9001", direction="me",
+                              role="suggestion", text="还在的", reply_to=1)
+    b = repo.chat_message_add(item_id="1001", seller_id="9001", direction="me",
+                              role="suggestion", text="还在的", reply_to=2)
+    assert a is not None and b is not None
+
+
+def test_auto_send_candidates_filters(fresh_db):
+    _seed_scored_item(fresh_db, item_id="1001", seller_id="9001", score=90, verdict="buy")
+    _seed_scored_item(fresh_db, item_id="1002", seller_id="9002", score=70, verdict="buy")
+    _seed_scored_item(fresh_db, item_id="1003", seller_id="9003", score=95, verdict="skip")
+    _seed_scored_item(fresh_db, item_id="1004", seller_id="encrypted", score=99, verdict="buy")
+
+    rows = repo.auto_send_candidates(85, True, 10)
+    assert [row["item_id"] for row in rows] == ["1001"]
+    rows = repo.auto_send_candidates(85, False, 10)
+    assert {row["item_id"] for row in rows} == {"1001", "1003"}
+
+
+async def test_greeting_template_and_no_key(fresh_db):
+    # 无 Key：AI 调用返回 None，不抛异常
+    assert await messaging.generate_greeting(item={"title": "x"}, settings={"llm_enabled": "0"}) is None
+    assert await messaging.generate_reply_suggestion(
+        item={"title": "x"}, conversation=[{"direction": "seller", "text": "在吗"}],
+        settings={"llm_enabled": "0"},
+    ) is None
+    # 固定模板优先，不依赖 AI
+    text = await messaging.generate_greeting(
+        item={"title": "x"}, settings={"chat_greeting_template": "你好，这台还在吗？"}
+    )
+    assert text == "你好，这台还在吗？"
+
+
+async def test_monitor_baseline_then_new_and_dedup(fresh_db):
+    repo.account_ensure("default")
+    hub = FakeMonitorHub(
+        inbox=[{"item_id": "1001", "seller_id": "9001", "nick": "小明", "unread": 1}],
+        conversations={"1001": [{"direction": "seller", "text": "你好，在吗"}]},
+    )
+    pipeline = Pipeline(hub=hub)
+
+    first = await pipeline.monitor_replies()
+    assert first["new"] == 0  # 首次只建基线
+    rows = repo.chat_messages_for_item("1001")
+    assert len(rows) == 1 and rows[0]["state"] == "seen"
+
+    # 同一句不重复提醒
+    second = await pipeline.monitor_replies()
+    assert second["new"] == 0
+    assert len(repo.chat_messages_for_item("1001")) == 1
+
+    # 新句子会产生 new
+    hub.conversations["1001"].append({"direction": "seller", "text": "最低 1800"})
+    third = await pipeline.monitor_replies()
+    assert third["new"] == 1
+    assert repo.chat_unseen_count() == 1
+
+
+async def test_generate_suggestions_merges_sent_history(fresh_db, monkeypatch):
+    _seed_scored_item(fresh_db)
+    observed = repo.chat_message_add(item_id="1001", seller_id="9001", direction="seller",
+                                     role="observed", text="还在吗", fingerprint="o1", state="new")
+    repo.message_add(item_id="1001", text="你好，在的", status="sent", seller_id="9001",
+                     request_id="r1")
+    seen = {}
+
+    async def fake_generate(*, item, conversation, settings):
+        seen["conversation"] = conversation
+        return "在的，你想问什么？"
+
+    monkeypatch.setattr("hunter.pipeline.generate_reply_suggestion", fake_generate)
+    repo.settings_set({"chat_auto_reply_enabled": "1"})
+    result = await Pipeline(hub=FakeMonitorHub()).generate_suggestions()
+    assert result == {"generated": 1, "failed": 0}
+    directions = [entry["direction"] for entry in seen["conversation"]]
+    # 同一秒内按插入顺序：先写到的卖家消息在前
+    assert directions == ["seller", "me"]
+    suggestions = [m for m in repo.chat_messages_for_item("1001") if m["role"] == "suggestion"]
+    assert len(suggestions) == 1 and suggestions[0]["reply_to"] == observed
+    assert repo.chat_has_suggestion_for(observed)
+
+
+async def test_auto_send_disabled_then_one_per_cycle(fresh_db):
+    _seed_scored_item(fresh_db)
+    repo.settings_set({"contact_enabled": "1", "chat_auto_send_enabled": "0"})
+    hub = FakeMonitorHub()
+    pipeline = Pipeline(hub=hub)
+    result = await pipeline.auto_send_greetings()
+    assert result["skipped"] is True and hub.sent == []
+
+    repo.settings_set({
+        "chat_auto_send_enabled": "1",
+        "chat_greeting_template": "你好，这台还在吗？",
+        "chat_auto_send_min_score": "85",
+        "chat_auto_send_require_buy": "1",
+        "chat_auto_send_daily_limit": "10",
+    })
+    result = await pipeline.auto_send_greetings()
+    assert result["sent"] == 1
+    assert len(hub.sent) == 1
+    assert hub.sent[0]["text"] == "你好，这台还在吗？"
+    # 已经联系过，下一轮没有候选
+    result = await pipeline.auto_send_greetings()
+    assert result["sent"] == 0 and result["candidates"] == 0
+    assert len(hub.sent) == 1
+
+
+def test_chat_api_read_endpoints(fresh_db):
+    from fastapi.testclient import TestClient
+    from hunter.web.app import app
+
+    repo.chat_message_add(item_id="1001", seller_id="9001", seller_nick="小明",
+                          direction="seller", role="observed", text="在吗",
+                          fingerprint="api1", state="new")
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert health["chat_unseen"] == 1
+        convs = client.get("/api/chat/conversations").json()
+        assert convs["unseen"] == 1
+        assert convs["items"][0]["last_text"] == "在吗"
+        read = client.post("/api/chat/mark-read", json={"item_id": "1001"}).json()
+        assert read["unseen"] == 0

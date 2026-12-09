@@ -1,69 +1,147 @@
-# 给卖家发消息（唯一的写操作）
+# 给卖家发消息与会话自动化
 
-> 状态：代码与只读探测已完成；**首次真实发送由用户在界面上点**，实现者不代发。
-> 自动化私聊可能违反闲鱼规则，可能被限流、限制私聊或封号。总开关默认关，且每次发送都要求手动二次确认。
+> 状态：手动发消息、自动发开场白、监听回复、AI 回复建议均已实现。
+> **真实发送默认全部关闭**；监听是只读操作，默认开启；AI 回复建议只生成草稿，默认开启。
+> 自动化私聊可能违反闲鱼规则，可能被限流、限制私聊或封号。请先用自己的小号验证，保守使用。
 
-## 会话页与实测结论
+## 功能地图（模仿 BossHunter）
 
-会话页 URL（不使用任何 WebSocket 逆向或第三方 IM 库）：
+| BossHunter | GooFishHunter | 默认 |
+| --- | --- | --- |
+| `executor/sender.py` 自动打招呼 | `Pipeline.auto_send_greetings()`：高分/AI buy 商品 → AI 个性化开场白 → 自动发送 | 关 |
+| `executor/monitor.py` 监听 HR 回复 | `Pipeline.monitor_replies()`：只读抓 IM 会话 → 指纹去重 → 新回复提醒 | 开 |
+| `monitor._generate_auto_reply` AI 回复 | `messaging.generate_reply_suggestion()`：结合聊天记录生成建议草稿，**不自动发送** | 关 |
+
+调用链：
+
+```
+Scheduler._auto_send_loop → Pipeline.auto_send_greetings
+  → repo.auto_send_candidates（高分、在售、有数字卖家 ID、没联系过）
+  → messaging.generate_greeting（AI 或固定模板）
+  → Pipeline.send_message → BrowserHub.send_chat → messages 审计
+
+Scheduler._monitor_loop → Pipeline.monitor_replies
+  → BrowserHub.read_im_inbox（只读会话列表）
+  → BrowserHub.read_im_conversation（只读完整会话）
+  → repo.chat_message_add（fingerprint 去重）
+  → notify.send（新回复提醒）
+  → Pipeline.generate_suggestions（可选，AI 草稿）
+```
+
+## 1. 手动发消息（原有能力）
+
+会话页 URL：
 
 ```
 https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 ```
 
 - `item_id`：`items.item_id`。
-- `seller_id`：`items.seller_id`，即详情 `sellerDO.sellerId` 的**明文数字 ID**；列表卡里的加密 ID 不可用，缺失时后端直接报 `no_seller`。
+- `seller_id`：`items.seller_id`，即详情 `sellerDO.sellerId` 的**明文数字 ID**；列表卡里的加密 ID 不可用。
+- `BrowserHub.send_chat(..., dry_run=True)` 只填不发，用于探测。
+- 发送前软节流、发送后回读确认；`unconfirmed` 绝不自动重试。
 
-只读探测脚本：`scripts/probe_chat.py`（`--mode mobile|desktop`，可选 `--item-id`、`--seller-id`），
-产物在 `~/.ruic-goofish-hunter/shots/chat_probe_*.png / .html`。探测只打开页面、截图、dump 候选选择器，
-**绝不点发送**；需要独占浏览器 profile，跑之前先停掉本地服务。
-
-2026-11-24 实测（无头 + 移动端仿真，即线上默认模式）：
+2026-11-24 实测（无头 + 移动端仿真）：
 
 | 结论 | 实测 |
 | --- | --- |
-| 页面可打开 | 会话对象与商品卡片正常加载，无「打开闲鱼 App」遮罩、无登录墙、无验证码 |
-| 输入框 | `textarea`，placeholder 命中「请输入…」；`CHAT_INPUT_SELECTORS` 用多套 fallback |
-| 发送按钮 | 在 `.sendbox-bottom--O2c5fyIe`（类名哈希会变，另有 `[class*='sendbox-bottom'] button` 兜底）内，文案是「发 送」（中间有空格）；**填字前 disabled，填字后才可点** |
-| 发送方式 | 优先点按钮；按钮不可用时 `keyboard.press("Enter")` 兜底（页面自带提示「按Enter键发送或点击发送按钮发送」） |
-| 回读确认 | 以会话区消息文本/条数变化为主，网络 ret 为辅；超时记 `unconfirmed`，不重试 |
+| 输入框 | `textarea`，placeholder 命中「请输入…」；多套 fallback |
+| 发送按钮 | `.sendbox-bottom--O2c5fyIe` 内，文案「发 送」；填字前 disabled |
+| 发送方式 | 优先点按钮；不可用时 `Enter` 兜底 |
+| 回读确认 | 输入框清空 + 消息文本出现在会话区；超时记 `unconfirmed` |
 
-`BrowserHub.send_chat(..., dry_run=True)` 已用真实会话 URL 验证：能定位输入框、填入文本、找到可用的发送按钮，且不点发送。
+## 2. 自动发送开场白（写操作，默认关）
 
-## 分层与调用链
+开启后，每个调度周期**最多发 1 条**，由 `chat_auto_send_interval_sec` 保证发送间隔。候选条件：
 
-```
-ItemDrawer.vue（发给卖家 → 预览可编辑 → 二次确认）
-  → POST /api/items/{id}/contact   (text, request_id, watch_id)
-  → Pipeline.send_message()        (校验/幂等/并发守卫/风控/审计)
-  → BrowserHub.send_chat()         (临时页 → 填充 → 点击 → 回读)
-  → repo.message_add()             (messages 表，成功失败全留痕)
-```
+- 商品在售（`sold_at IS NULL`）；
+- 卖家 ID 是明文数字；
+- 最新规则分 ≥ `chat_auto_send_min_score`（默认 85）；
+- 可选要求 AI 结论为 `buy`（默认要求）；
+- `messages` 表里从来没给这个商品发过消息。
 
-- 聊天动作使用 `ctx.new_page()` 临时页并在 `finally` 关闭，**不污染每账号唯一常驻页**；
-  全程持 `session_lock(account)`，避免与扫描抢浏览器。
-- 移动端 H5 不可用时可开 `contact_desktop_fallback=1` 拉起可见桌面窗，用完回滚到默认无头模式。
-- 页面出现验证码 / 滑块 / 风控文案 → 立即停机、`start_cooldown`、账号标 `risk`；登录墙 → 账号标 `expired`。
-- 发送前软节流 3–5 秒（`contact_pace_sec`），只降低风控概率，不阻断用户。
-- **永不自动重试**：`unconfirmed` 明确提示「可能已发出，去闲鱼确认，别重复发」。
+话术来源：
 
-## 设置项（SQLite `settings` 表）
+1. `chat_greeting_template` 非空：直接用固定模板，不调 AI；
+2. 否则调用 `messaging.generate_greeting`，结合商品标题/描述/成色/规格、卖家画像、市场价中位数、AI 复核意见生成 40–90 字开场白。
+
+真实发送仍受 `contact_enabled` 总开关控制；每日受 `chat_auto_send_daily_limit` 限制；成功/失败全部进 `messages` 审计。
+
+## 3. 监听卖家回复（只读，默认开）
+
+每个监听周期：
+
+1. 打开 `https://www.goofish.com/im`，只读抓取会话列表；
+2. 取前 `chat_monitor_max_conversations` 个带 `itemId + peerUserId` 的会话；
+3. 逐个打开会话页，只读抓取消息气泡；
+4. 只保留卖家消息，用 `sha1(item_id|seller_id|text)` 去重；
+5. 新消息写入 `chat_messages(role=observed, state=new)`，并通过已配置的通知渠道提醒。
+
+**首次运行只建立基线**：历史消息照常入库，但标成 `seen`，避免开机刷屏。之后只把新出现的文本标为 `new`。
+
+> 注意：闲鱼 IM 的类名带哈希，前端改版会导致选择器失效。提供了只读探测脚本校准，见下文。
+
+## 4. AI 回复建议（只读草稿，默认开）
+
+`chat_auto_reply_enabled` 默认开启，监听循环会把 `state=new` 的卖家消息交给 AI：
+
+- 上下文 = 监听到的卖家消息 + `messages` 表里我方已发送的话术，按时间正序；
+- 复用 `scoring/llm.py` 的 OpenAI 兼容网关（同一个 Base URL / Key / Model）；
+- 生成 30–100 字口语化回复建议，写入 `chat_messages(role=suggestion, state=draft)`；
+- **绝不自动发送**。在「会话」页可以采纳并编辑，确认后手动发送。
+
+也支持在会话页点「AI 建议」按需生成单条草稿。
+
+## 5. 设置项
 
 | key | 默认 | 说明 |
 | --- | --- | --- |
-| `contact_enabled` | `0` | 总开关，关时接口直接 403，不进浏览器、不落库 |
-| `contact_pace_sec` | `4` | 发送前软节流秒数 |
-| `contact_desktop_fallback` | `0` | 允许在移动端 H5 不可用时拉起可见桌面窗 |
+| `contact_enabled` | `0` | 所有真实发送的总开关（写操作） |
+| `contact_pace_sec` | `4` | 点击发送前的软节流秒数 |
+| `contact_desktop_fallback` | `0` | 移动端不可用时是否允许桌面窗 |
 | `contact_max_len` | `500` | 单条话术字数上限 |
+| `chat_monitor_enabled` | `1` | 监听卖家回复（只读） |
+| `chat_monitor_interval_sec` | `300` | 监听周期（秒） |
+| `chat_monitor_max_conversations` | `10` | 每轮最多翻几个会话 |
+| `chat_monitor_lookback_hours` | `72` | 预留：历史会话回看窗口 |
+| `chat_auto_reply_enabled` | `1` | AI 自动生成回复建议（只读草稿） |
+| `chat_auto_send_enabled` | `0` | 自动给高分商品发开场白（写操作） |
+| `chat_auto_send_min_score` | `85` | 触发自动发送的最低规则分 |
+| `chat_auto_send_require_buy` | `1` | 是否要求 AI 结论为 buy |
+| `chat_auto_send_daily_limit` | `10` | 每天最多自动发几条 |
+| `chat_auto_send_interval_sec` | `300` | 两条自动发送之间的最小间隔 |
+| `chat_auto_reply_send_enabled` | `0` | 预留：采纳后是否允许程序代发（当前 UI 不启用） |
+| `chat_greeting_template` | 空 | 固定开场白；非空时优先用它 |
+| `chat_reply_style` | 空 | AI 回复风格偏好 |
 
-前端入口：设置 → 「AI 与阈值」→「允许给卖家发消息」（默认关，标红「写操作」）。
+内部基线标记：`chat_monitor_baseline_v1`（首次监听后置 1，不需要用户配置）。
 
-## 首次真实发送建议
+## 6. 探测与校准 IM 选择器
 
-1. 确认账号状态不是 `risk`、冷却已过；两个关注最好保持暂停，避免和扫描抢会话。
-2. 选一个自己发布的商品、或发给自己的另一个号，用「你好，还在吗」这类短句。
-3. 在商品详情抽屉里点「发给卖家」→ 编辑 → 下一步 → 确认发送（真实发送、无法撤回）。
-4. 对照 `/api/logs`、`messages` 表与闲鱼 App 里的会话确认结果。
-5. 若返回 `unconfirmed`，**不要立刻再点一次**，先去闲鱼确认是否已发出。
+`read_im_inbox` / `read_im_conversation` 使用多套 fallback 选择器，但闲鱼 DOM 会变。怀疑监听抓不到时：
 
-发送频率建议（软提示，程序不强制）：操作间隔 3–5 秒、每条间隔 30 秒以上、连续不超过 10 条。
+```bash
+# 先停掉本地服务，独占浏览器 profile
+.venv/Scripts/python scripts/probe_im.py
+# 或指定一个已知会话
+.venv/Scripts/python scripts/probe_im.py --item 1101689613531 --seller 1086438692
+# 桌面形态
+.venv/Scripts/python scripts/probe_im.py --mode desktop
+```
+
+脚本只导航、只截图、只 `evaluate`，**绝不点击发送**。产物在 `~/.ruic-goofish-hunter/shots/im_probe_*`：
+
+- `im_inbox_*.png/.html`：会话列表页；
+- `im_conversation_*.png/.html`：单个会话页；
+- `im_probe_*.json`：页面文本、风控/登录标记、选择器提取结果。
+
+根据 `extracted` 是否为空、HTML 里的真实类名，调整 `session.py` 的 `JS_EXTRACT_IM_LIST` / `JS_EXTRACT_IM_MESSAGES`。
+
+## 7. 风控与安全边界
+
+- 监听和发送都复用 `session_lock(account)`，不能和扫描抢浏览器；
+- 验证码/滑块/风控文案 → 立即停机、`start_cooldown`、账号标 `risk`；
+- 登录墙 → 账号标 `expired`；
+- 发送失败不自动重试，`unconfirmed` 明确提示去闲鱼确认；
+- 自动发送每轮最多 1 条、每日有上限、两次之间有最小间隔；
+- 所有真实发送都进 `messages` 表；监听到的消息和 AI 草稿进 `chat_messages` 表，可审计。

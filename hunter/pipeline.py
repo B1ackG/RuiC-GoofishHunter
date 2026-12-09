@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import traceback
 from datetime import datetime
@@ -35,6 +36,7 @@ def _is_cooldown_notice(exc: BaseException) -> bool:
 from hunter.goofish.query import SearchQuery
 from hunter.goofish.session import BrowserHub
 from hunter.logbus import BUS
+from hunter.messaging import generate_greeting, generate_reply_suggestion
 from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo, Watch
 from hunter.notify import digest_text, format_alert, in_quiet_hours, send
 from hunter.scoring import llm
@@ -53,6 +55,8 @@ class Pipeline:
         self._sweeping = False
         self._adjudicating: set[str] = set()
         self._sending: set[str] = set()
+        self._monitoring = False          # 会话监听循环守卫
+        self._auto_sending = False        # 自动发送循环守卫
 
     # ------------------------------------------------------------------ 入口
     async def run_watch(self, watch_id: int, trigger: str = "manual") -> dict:
@@ -1310,6 +1314,232 @@ class Pipeline:
             if acquired:
                 lock.release()
             self._sending.discard(item_id)
+
+    # ------------------------------------------------------------------ 会话监听（只读，默认开）
+    async def monitor_replies(self) -> dict:
+        """只读抓取闲鱼 IM，把卖家消息落库并去重识别为新回复。
+
+        不发送任何东西。新消息写入 chat_messages(role=observed, state=new)，
+        由 generate_suggestions 或用户手动处理。返回本轮统计。
+        """
+        init_db()
+        settings = repo.settings_all()
+        if settings.get("chat_monitor_enabled", "1") != "1":
+            return {"skipped": True, "reason": "disabled"}
+        if self._monitoring:
+            return {"skipped": True, "reason": "running"}
+        if self._running or self._sending:
+            return {"skipped": True, "reason": "busy"}
+
+        account = self._default_account()
+        remaining = self._cooldown_left(account)
+        if remaining > 0:
+            return {"skipped": True, "reason": "cooldown", "cooldown_remaining": int(remaining)}
+
+        self._monitoring = True
+        stats = {"inbox": 0, "conversations": 0, "new": 0, "failed": 0}
+        # 首次监听只建立基线：历史消息照常入库，但标成 seen，避免一开机刷屏。
+        baseline_done = settings.get("chat_monitor_baseline_v1", "0") == "1"
+        observed_state = "new" if baseline_done else "seen"
+        lock = self.hub.session_lock(account)
+        acquired = False
+        try:
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=8)
+                acquired = True
+            except asyncio.TimeoutError:
+                return {"skipped": True, "reason": "busy"}
+
+            # 1) 抓会话列表
+            try:
+                inbox = await self.hub.read_im_inbox(account)
+            except LoginRequired as exc:
+                row = repo.account_get_by_name(account)
+                if row:
+                    repo.account_set_status(row["id"], "expired", str(exc))
+                BUS.emit("error", f"监听会话：登录态失效：{exc}", contact=True)
+                return {"skipped": True, "reason": "login", "error": str(exc)}
+            except RiskControl as exc:
+                if not _is_cooldown_notice(exc):
+                    self._risk_backoff(account, str(exc))
+                BUS.emit("warn", f"监听会话触发风控：{exc}", contact=True)
+                return {"skipped": True, "reason": "risk", "error": str(exc)}
+            except Exception as exc:  # noqa: BLE001
+                BUS.emit("warn", f"监听会话列表失败：{exc}", contact=True)
+                stats["failed"] += 1
+                inbox = []
+            stats["inbox"] = len(inbox)
+            if not baseline_done:
+                repo.settings_set({"chat_monitor_baseline_v1": "1"})
+
+            max_conv = self._positive_int(settings.get("chat_monitor_max_conversations"), 10)
+            # 2) 逐个会话抓消息（只翻前 N 个，保护账号）
+            for conv in inbox[:max_conv]:
+                item_id = str(conv.get("item_id") or "").strip()
+                seller_id = str(conv.get("seller_id") or "").strip()
+                nick = str(conv.get("nick") or "").strip()
+                if not item_id or not seller_id.isdigit():
+                    # 列表没带 ID 的会话跳过：没有 ID 无法稳定去重，也无法关联商品
+                    continue
+                try:
+                    messages = await self.hub.read_im_conversation(account, item_id, seller_id)
+                except (LoginRequired, RiskControl):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    stats["failed"] += 1
+                    BUS.emit("warn", f"读取会话失败 {item_id[:12]}：{exc}", contact=True)
+                    continue
+                stats["conversations"] += 1
+                for msg in messages:
+                    if str(msg.get("direction") or "seller") != "seller":
+                        continue  # 只记卖家消息；我方消息由 messages 表审计
+                    text = re.sub(r"\s+", " ", str(msg.get("text") or "")).strip()
+                    if len(text) < 2:
+                        continue
+                    import hashlib
+                    fp = hashlib.sha1(
+                        f"im|{item_id}|{seller_id}|{text}".encode("utf-8")
+                    ).hexdigest()
+                    new_id = repo.chat_message_add(
+                        item_id=item_id, seller_id=seller_id, seller_nick=nick,
+                        account=account, direction="seller", role="observed",
+                        text=text, fingerprint=fp, state=observed_state,
+                        raw={"unread": conv.get("unread", 0)},
+                    )
+                    if new_id and observed_state == "new":
+                        stats["new"] += 1
+
+            if stats["new"]:
+                unseen = repo.chat_unseen_count()
+                BUS.emit("ok", f"监听到 {stats['new']} 条卖家新回复（累计未处理 {unseen} 条）",
+                         contact=True)
+                # 通知：只提醒，不带 AI 内容
+                settings = repo.settings_all()
+                title = f"闲鱼 · {stats['new']} 条新回复"
+                body = f"有 {stats['new']} 条卖家新回复，去「会话」页查看。\n累计未处理 {unseen} 条。"
+                try:
+                    await send(title, body, settings)
+                except Exception:  # noqa: BLE001
+                    pass
+            return stats
+        finally:
+            if acquired:
+                lock.release()
+            self._monitoring = False
+
+    def conversation_context(self, item_id: str, limit: int = 40) -> list[dict]:
+        """合并监听到的卖家消息 + 我方发送审计，按时间正序给 AI 看。"""
+        merged: list[dict] = []
+        for row in repo.chat_messages_for_item(item_id, limit=limit):
+            if row.get("role") not in ("observed", "sent"):
+                continue
+            merged.append({
+                "direction": row.get("direction"),
+                "text": row.get("text"),
+                "created_at": row.get("created_at") or "",
+            })
+        for row in repo.messages_for_item(item_id, limit=limit):
+            if row.get("status") != "sent":
+                continue
+            merged.append({
+                "direction": "me",
+                "text": row.get("text"),
+                "created_at": row.get("created_at") or "",
+            })
+        merged.sort(key=lambda entry: entry["created_at"])
+        return merged[-limit:]
+
+    async def generate_suggestions(self, limit: int = 8) -> dict:
+        """给 state=new 的卖家消息生成 AI 回复建议草稿（不发送）。"""
+        init_db()
+        settings = repo.settings_all()
+        if settings.get("chat_auto_reply_enabled", "0") != "1":
+            return {"skipped": True, "reason": "disabled"}
+        pending = repo.chat_pending_observed(limit=limit)
+        ok = fail = 0
+        for row in pending:
+            oid = row["id"]
+            if repo.chat_has_suggestion_for(oid):
+                repo.chat_mark_state(oid, "handled")
+                continue
+            item = repo.item_get(row["item_id"]) or {"title": row["item_id"], "price": None}
+            conversation = self.conversation_context(row["item_id"], limit=40)
+            text = await generate_reply_suggestion(
+                item=item, conversation=conversation, settings=settings,
+            )
+            if text:
+                repo.chat_message_add(
+                    item_id=row["item_id"], seller_id=row["seller_id"],
+                    seller_nick=row["seller_nick"], account=row["account"],
+                    direction="me", role="suggestion", text=text,
+                    state="draft", reply_to=oid, model=settings.get("llm_model", ""),
+                )
+                repo.chat_mark_state(oid, "handled")
+                ok += 1
+            else:
+                fail += 1
+            await asyncio.sleep(0.3)
+        return {"generated": ok, "failed": fail}
+
+    @staticmethod
+    def _positive_int(value: object, default: int) -> int:
+        try:
+            return max(1, int(value))
+        except (TypeError, ValueError):
+            return default
+
+    # ------------------------------------------------------------------ 自动发送开场白（写，默认关）
+    async def auto_send_greetings(self) -> dict:
+        """给高分/AI buy 且未联系过的商品生成开场白并发送。默认关。"""
+        init_db()
+        settings = repo.settings_all()
+        if settings.get("chat_auto_send_enabled", "0") != "1":
+            return {"skipped": True, "reason": "disabled"}
+        if self._auto_sending:
+            return {"skipped": True, "reason": "running"}
+        if self._running or self._monitoring or self._sending:
+            return {"skipped": True, "reason": "busy"}
+
+        account = self._default_account()
+        remaining = self._cooldown_left(account)
+        if remaining > 0:
+            return {"skipped": True, "reason": "cooldown", "cooldown_remaining": int(remaining)}
+
+        # 每日限额：按今天 00:00 起统计 auto: 前缀的成功发送
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        daily_limit = self._positive_int(settings.get("chat_auto_send_daily_limit"), 10)
+        used = repo.auto_send_count_since(today)
+        if used >= daily_limit:
+            return {"skipped": True, "reason": "daily_limit", "used": used, "limit": daily_limit}
+
+        min_score = self._positive_int(settings.get("chat_auto_send_min_score"), 85)
+        require_buy = settings.get("chat_auto_send_require_buy", "1") == "1"
+        # 每轮只发 1 条：真正的发送间隔由调度器的 chat_auto_send_interval_sec 保证，
+        # 不在 Pipeline 里 sleep 几分钟，避免阻塞其它任务。
+        candidates = repo.auto_send_candidates(min_score, require_buy, 1)
+        if not candidates:
+            return {"sent": 0, "candidates": 0}
+
+        self._auto_sending = True
+        stats = {"candidates": 1, "sent": 0, "failed": 0, "no_text": 0}
+        try:
+            row = candidates[0]
+            item_id = row["item_id"]
+            text = await generate_greeting(item=row, score=row, settings=settings)
+            if not text:
+                stats["no_text"] = 1
+                return stats
+            rid = f"auto:{item_id}:{int(datetime.now().timestamp())}"
+            result = await self.send_message(item_id, text, request_id=rid, watch_id=None)
+            if result.get("ok"):
+                stats["sent"] = 1
+                BUS.emit("ok", f"自动开场白已发送：{(row.get('title') or '')[:20]}",
+                         item=item_id, contact=True)
+            else:
+                stats["failed"] = 1
+            return stats
+        finally:
+            self._auto_sending = False
 
     def _entry_from_score(self, row: dict) -> Optional[dict]:
         item = repo.item_get(row["item_id"])

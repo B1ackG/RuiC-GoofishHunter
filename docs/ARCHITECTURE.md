@@ -29,6 +29,12 @@ flowchart LR
     N --> O[Vue 界面]
     B --> P[SSE 实时日志<br/>logbus.py]
     P --> O
+    A --> Q[会话监听 / 自动发送<br/>pipeline.py]
+    Q --> C
+    Q --> R[AI 话术<br/>messaging.py]
+    R --> S[(chat_messages 表)]
+    Q --> S
+    S --> N
 ```
 
 ## 3. 一次扫描的数据流
@@ -157,8 +163,9 @@ hunter/
   models.py        Watch / ItemCard / ItemDetail / SellerInfo / MarketStats / ScoreResult
   db.py            schema + 迁移 + 连接
   repo.py          所有 SQL
-  pipeline.py      一次扫描的编排
-  scheduler.py     asyncio 调度
+  pipeline.py      一次扫描的编排 + 会话监听 / 自动发送
+  scheduler.py     asyncio 调度（扫描 / 监听 / 自动发送）
+  messaging.py     AI 开场白与回复建议（只生成，不发送）
   notify.py        渠道 + 去重 + 静默时段
   login.py         扫码登录 / 登录态导入
   logbus.py        事件总线（文件 + SSE）

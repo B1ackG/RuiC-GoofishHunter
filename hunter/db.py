@@ -258,6 +258,30 @@ CREATE INDEX IF NOT EXISTS idx_messages_item ON messages(item_id, created_at DES
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
 -- SQLite 的唯一索引允许多个 NULL，所以不用部分索引
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_req ON messages(request_id);
+
+-- 会话消息：监听到的卖家回复 + AI 生成的回复建议草稿。
+-- 这是「读」的产物，只有 suggestion 被人工采纳时才会走 messages 表真正发送。
+-- fingerprint 用于去重：同一条对方消息只入库一次，避免每轮监听重复提醒。
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id      TEXT DEFAULT '',
+    seller_id    TEXT DEFAULT '',
+    seller_nick  TEXT DEFAULT '',
+    account      TEXT DEFAULT '',
+    direction    TEXT NOT NULL DEFAULT 'seller',  -- seller | me | system
+    role         TEXT NOT NULL DEFAULT 'observed', -- observed | suggestion
+    text         TEXT NOT NULL DEFAULT '',
+    fingerprint  TEXT NOT NULL DEFAULT '',
+    -- observed：new | seen | handled；suggestion：draft | accepted | dismissed
+    state        TEXT NOT NULL DEFAULT 'new',
+    reply_to     INTEGER,               -- suggestion 指向的 observed 消息 id
+    model        TEXT DEFAULT '',
+    raw_json     TEXT DEFAULT '{}',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_item ON chat_messages(item_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_state ON chat_messages(role, state, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_fp ON chat_messages(fingerprint);
 """
 
 DEFAULT_SETTINGS = {
@@ -297,6 +321,20 @@ DEFAULT_SETTINGS = {
     "seller_profile_pages": "2",    # AI 复核前补卖家在售/评价，最多翻几页
     "seller_profile_ttl_hours": "24",
     "seller_profile_budget": "8",   # 每轮自动复核最多补几个卖家画像
+    # --- 会话：监听默认开（只读），任何真实发送默认关 ---
+    "chat_monitor_enabled": "1",    # 监听卖家回复的总开关（只读，默认开）
+    "chat_monitor_interval_sec": "300",  # 监听周期（秒）
+    "chat_monitor_max_conversations": "10",  # 每轮最多翻几个会话
+    "chat_monitor_lookback_hours": "72",     # 只关心里这段时间内的会话
+    "chat_auto_reply_enabled": "1", # AI 回复建议自动生成（只读草稿，默认开）
+    "chat_auto_send_enabled": "0",  # 【写】自动给高分商品发开场白（默认关）
+    "chat_auto_send_min_score": "85",      # 触发自动发送的最低规则分
+    "chat_auto_send_require_buy": "1",     # 是否要求 AI 结论为 buy
+    "chat_auto_send_daily_limit": "10",    # 每天最多自动发几条
+    "chat_auto_send_interval_sec": "300",  # 两条自动发送之间的最小间隔
+    "chat_auto_reply_send_enabled": "0",   # 【写】采纳建议后是否允许程序代发（默认关）
+    "chat_greeting_template": "",   # 固定话术模板；非空时自动发送优先用它，不调 AI
+    "chat_reply_style": "",         # 回复风格偏好（写进 AI prompt）
 }
 
 

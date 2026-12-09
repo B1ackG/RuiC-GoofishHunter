@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
   getAccounts,
   getLoginStatus,
@@ -81,6 +82,18 @@ const defaults: Record<string, string> = {
   search_provider: 'deepseek',
   search_max_results: '5',
   contact_enabled: '0',
+  chat_monitor_enabled: '1',
+  chat_monitor_interval_sec: '300',
+  chat_monitor_max_conversations: '10',
+  chat_monitor_lookback_hours: '72',
+  chat_auto_reply_enabled: '1',
+  chat_auto_send_enabled: '0',
+  chat_auto_send_min_score: '85',
+  chat_auto_send_require_buy: '1',
+  chat_auto_send_daily_limit: '10',
+  chat_auto_send_interval_sec: '300',
+  chat_greeting_template: '',
+  chat_reply_style: '',
   llm_base_url: 'https://api.deepseek.com',
   llm_model: 'deepseek-flash',
   llm_top_n: '8',
@@ -253,6 +266,37 @@ async function setContactEnabled(value: boolean): Promise<void> {
     toast.error(errorMessage(problem))
   } finally {
     contactSaving.value = false
+  }
+}
+
+function saveChat(): Promise<void> {
+  return saveBlock('会话设置', [
+    'chat_monitor_interval_sec',
+    'chat_monitor_max_conversations',
+    'chat_monitor_lookback_hours',
+    'chat_auto_send_min_score',
+    'chat_auto_send_require_buy',
+    'chat_auto_send_daily_limit',
+    'chat_auto_send_interval_sec',
+    'chat_greeting_template',
+    'chat_reply_style',
+  ])
+}
+
+const chatToggleSaving = ref(false)
+async function setChatToggle(key: string, value: boolean): Promise<void> {
+  if (chatToggleSaving.value) return
+  const previous = form[key]
+  form[key] = value ? '1' : '0'
+  chatToggleSaving.value = true
+  try {
+    await putSettings({ [key]: form[key] })
+    toast.success(value ? '已开启' : '已关闭')
+  } catch (problem) {
+    form[key] = previous
+    toast.error(errorMessage(problem))
+  } finally {
+    chatToggleSaving.value = false
   }
 }
 
@@ -839,6 +883,129 @@ onBeforeUnmount(() => {
           <div class="flex items-center gap-3">
             <button type="button" class="btn btn-primary btn-sm h-8" @click="saveAi">保存 AI 设置</button>
           </div>
+        </div>
+      </section>
+
+      <section class="surface-card mt-4 p-5 lg:p-6">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="font-display text-[17px] font-semibold text-ink">会话与自动私聊</h2>
+            <p class="mt-1 max-w-[72ch] text-[11px] leading-relaxed text-muted">
+              模仿 BossHunter 的自动发送 / 监听回复 / AI 回复，但沿用闲鱼的风控与审计。监听只读；AI 只生成草稿；所有真实发送仍受上方「允许给卖家发消息」总开关控制。自动化私聊可能被闲鱼限流或封号，请保守使用。
+            </p>
+          </div>
+          <RouterLink to="/chat" class="btn btn-secondary btn-sm h-8">
+            <Icon name="chat" :size="13" />
+            打开会话页
+          </RouterLink>
+        </div>
+
+        <div class="mt-5 space-y-4">
+          <div class="flex items-center justify-between gap-4 border-b border-line pb-3.5">
+            <div>
+              <p class="text-[12.5px] text-ink">监听卖家回复 <span class="text-[10px] text-jade">只读</span></p>
+              <p class="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+                定时打开闲鱼 IM 会话列表，识别新回复并提醒。不点击、不发送。默认开。
+              </p>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-[10.5px]" :class="form.chat_monitor_enabled === '1' ? 'text-jade' : 'text-muted'">
+                {{ chatToggleSaving ? '保存中…' : form.chat_monitor_enabled === '1' ? '开' : '关' }}
+              </span>
+              <Toggle
+                :model-value="form.chat_monitor_enabled === '1'"
+                :disabled="chatToggleSaving"
+                label="监听卖家回复"
+                @update:model-value="setChatToggle('chat_monitor_enabled', $event)"
+              />
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-4 border-b border-line pb-3.5">
+            <div>
+              <p class="text-[12.5px] text-ink">AI 自动生成回复建议 <span class="text-[10px] text-jade">只读草稿</span></p>
+              <p class="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+                检测到卖家新回复后，让 AI 结合聊天记录生成建议草稿；只在会话页展示，绝不自动发送。默认关，开启后复用上方 AI Key。
+              </p>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-[10.5px]" :class="form.chat_auto_reply_enabled === '1' ? 'text-jade' : 'text-muted'">
+                {{ chatToggleSaving ? '保存中…' : form.chat_auto_reply_enabled === '1' ? '开' : '关' }}
+              </span>
+              <Toggle
+                :model-value="form.chat_auto_reply_enabled === '1'"
+                :disabled="chatToggleSaving"
+                label="AI 自动生成回复建议"
+                @update:model-value="setChatToggle('chat_auto_reply_enabled', $event)"
+              />
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-4 border-b border-line pb-3.5">
+            <div>
+              <p class="text-[12.5px] text-ink">自动给高分商品发开场白 <span class="text-[10px] text-red">写操作</span></p>
+              <p class="mt-0.5 text-[10.5px] leading-relaxed text-muted">
+                筛选高分且 AI 判 buy 的在售商品，用 AI 生成个性化开场白后自动发送。需要先开「允许给卖家发消息」，并受每日限额约束。默认关。
+              </p>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-[10.5px]" :class="form.chat_auto_send_enabled === '1' ? 'text-red' : 'text-muted'">
+                {{ chatToggleSaving ? '保存中…' : form.chat_auto_send_enabled === '1' ? '开' : '关' }}
+              </span>
+              <Toggle
+                :model-value="form.chat_auto_send_enabled === '1'"
+                :disabled="chatToggleSaving"
+                label="自动给高分商品发开场白"
+                @update:model-value="setChatToggle('chat_auto_send_enabled', $event)"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-4 grid gap-4 sm:grid-cols-2">
+          <FormField label="监听周期（秒）" help="默认 300；越短越及时，也越容易触发风控">
+            <input v-model="form.chat_monitor_interval_sec" type="number" min="60" class="field num" />
+          </FormField>
+          <FormField label="每轮最多翻几个会话" help="只读抓取也有频率限制，默认 10">
+            <input v-model="form.chat_monitor_max_conversations" type="number" min="1" max="50" class="field num" />
+          </FormField>
+          <FormField label="自动发送最低规则分" help="默认 85；只给达到这个分数的商品发">
+            <input v-model="form.chat_auto_send_min_score" type="number" min="0" max="100" class="field num" />
+          </FormField>
+          <FormField label="每天最多自动发几条" help="默认 10；达到额度当天不再自动发">
+            <input v-model="form.chat_auto_send_daily_limit" type="number" min="1" max="100" class="field num" />
+          </FormField>
+          <FormField label="自动发送最小间隔（秒）" help="默认 300；两条之间至少隔多久">
+            <input v-model="form.chat_auto_send_interval_sec" type="number" min="60" class="field num" />
+          </FormField>
+          <FormField label="是否要求 AI 判 buy" help="默认开；关闭后只要规则分够就发">
+            <SelectField
+              v-model="form.chat_auto_send_require_buy"
+              :options="[
+                { value: '1', label: '要求 AI = buy' },
+                { value: '0', label: '不要求，只看规则分' },
+              ]"
+              aria-label="是否要求AI判buy"
+            />
+          </FormField>
+          <FormField
+            label="固定开场白模板"
+            help="非空时自动发送优先用它，不调 AI；留空则按商品个性化生成"
+            class="sm:col-span-2"
+          >
+            <textarea
+              v-model="form.chat_greeting_template"
+              class="field min-h-[70px] resize-y text-[12px]"
+              placeholder="例如：你好，这台还在吗？想确认一下成色和是否拆修。"
+            ></textarea>
+          </FormField>
+          <FormField label="回复风格偏好" help="可选，写进 AI prompt；例如：简洁、直接问重点，不要客套" class="sm:col-span-2">
+            <input v-model="form.chat_reply_style" class="field text-[12px]" placeholder="例如：简短口语，不要重复问题" />
+          </FormField>
+        </div>
+
+        <div class="mt-5 flex justify-end border-t border-line pt-3">
+          <button type="button" class="btn btn-primary btn-sm h-8" @click="saveChat">保存会话设置</button>
         </div>
       </section>
     </template>

@@ -354,6 +354,67 @@ export interface ContactResult {
   message?: MessageRecord
 }
 
+export interface ChatMessage {
+  id: number
+  item_id: string
+  seller_id: string
+  seller_nick: string | null
+  account: string
+  direction: 'seller' | 'me' | 'system'
+  role: 'observed' | 'suggestion'
+  text: string
+  state: string
+  reply_to: number | null
+  model: string | null
+  created_at: string
+  raw?: Record<string, unknown>
+}
+
+export interface ChatConversation {
+  item_id: string
+  seller_id: string
+  seller_nick: string | null
+  title: string | null
+  link: string | null
+  last_at: string
+  last_text: string
+  last_direction: string
+  new_count: number
+  contacted: boolean
+}
+
+export interface ChatConversationsResult {
+  items: ChatConversation[]
+  unseen: number
+  monitor_enabled: boolean
+  auto_suggest: boolean
+  contact_enabled: boolean
+  auto_send_enabled: boolean
+}
+
+export interface ChatMessagesResult {
+  item: ItemRow
+  messages: ChatMessage[]
+  audit: MessageRecord[]
+}
+
+export interface ChatSuggestResult {
+  ok: boolean
+  suggestion_id: number | null
+  text: string
+}
+
+export interface AutoSendPreviewItem {
+  item_id: string
+  title: string
+  price: number | null
+  seller_id: string
+  seller_nick: string | null
+  score: number
+  llm_verdict: string | null
+  greeting: string | null
+}
+
 export interface Overview {
   total_items: number
   active_items?: number
@@ -431,6 +492,8 @@ export interface Health {
   headless: boolean
   browser: string
   contact?: boolean
+  chat_monitor?: boolean
+  chat_unseen?: number
   prompt_version?: string
 }
 
@@ -613,6 +676,53 @@ export function contactItem(
     request_id: requestId,
     watch_id: watchId ?? null,
   })
+}
+
+export function getChatConversations(signal?: AbortSignal): Promise<ChatConversationsResult> {
+  return get<ChatConversationsResult>('/chat/conversations', signal)
+}
+
+export function getChatMessages(itemId: string, signal?: AbortSignal): Promise<ChatMessagesResult> {
+  return get<ChatMessagesResult>(`/chat/messages${query({ item_id: itemId })}`, signal)
+}
+
+export function markChatRead(itemId = ''): Promise<{ ok: boolean; unseen: number }> {
+  return send<{ ok: boolean; unseen: number }>('/chat/mark-read', 'POST', { item_id: itemId })
+}
+
+export function suggestChatReply(itemId: string): Promise<ChatSuggestResult> {
+  return send<ChatSuggestResult>('/chat/suggest', 'POST', { item_id: itemId })
+}
+
+export function sendChatReply(
+  itemId: string,
+  text: string,
+  suggestionId: number | null,
+  requestId: string,
+  watchId?: number,
+): Promise<ContactResult> {
+  return send<ContactResult>('/chat/reply', 'POST', {
+    item_id: itemId,
+    text,
+    suggestion_id: suggestionId,
+    request_id: requestId,
+    watch_id: watchId ?? null,
+  })
+}
+
+export function runChatMonitor(): Promise<Record<string, unknown>> {
+  return send<Record<string, unknown>>('/chat/monitor/run', 'POST')
+}
+
+export function previewAutoSend(limit = 5): Promise<{ items: AutoSendPreviewItem[]; count: number }> {
+  return send<{ items: AutoSendPreviewItem[]; count: number }>(
+    `/chat/auto-send/preview${query({ limit })}`,
+    'POST',
+  )
+}
+
+export function runAutoSend(): Promise<Record<string, unknown>> {
+  return send<Record<string, unknown>>('/chat/auto-send/run', 'POST')
 }
 
 export function getRuns(limit = 30, signal?: AbortSignal): Promise<RunRow[]> {
