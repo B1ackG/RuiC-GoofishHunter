@@ -145,7 +145,7 @@ def test_scores_pending_llm_skips_success_and_keeps_errors(fresh_db):
     for item_id, score in (("low", 40), ("empty", 80), ("ok", 90), ("err", 70)):
         repo.item_upsert_card(_card(item_id))
         repo.score_upsert(item_id, watch.id, ScoreResult(score=score, verdict="值得看"))
-    repo.score_set_llm("ok", watch.id, {"verdict": "skip", "summary": "漏液"})
+    repo.score_set_llm("ok", watch.id, {"ai_delta": -8, "summary": "漏液"})
     repo.score_set_llm("err", watch.id, {"error": "HTTP 400: thinking", "prompt_version": "x"})
     pending = repo.scores_pending_llm(watch.id, min_score=60, limit=8)
     assert [row["item_id"] for row in pending] == ["empty", "err"]
@@ -500,11 +500,10 @@ def _score(item_id, watch_id, score=80, verdict="值得看"):
     repo.score_upsert(item_id, watch_id, ScoreResult(score=score, verdict=verdict))
 
 
-def _llm(item_id, watch_id, verdict="watch", confidence=0.8, ai_score=70):
-    repo.score_set_llm(item_id, watch_id, {
-        "verdict": verdict, "confidence": confidence, "ai_score": ai_score,
-        "prompt_version": "hunter-adj-2",
-    })
+def _llm(item_id, watch_id, *, ai_delta=4, confidence=0.8, **extra):
+    payload = {"ai_delta": ai_delta, "confidence": confidence, "prompt_version": "hunter-adj-6"}
+    payload.update(extra)
+    repo.score_set_llm(item_id, watch_id, payload)
 
 
 def test_market_competitors_only_same_bucket(fresh_db):
@@ -652,18 +651,18 @@ def test_score_set_llm_clears_stale_and_error_keeps_previous(fresh_db):
     watch = _watch()
     repo.item_upsert_card(_card("1001"))
     _score("1001", watch.id)
-    _llm("1001", watch.id, verdict="buy", confidence=0.9, ai_score=88)
+    _llm("1001", watch.id, ai_delta=8, confidence=0.9)
     repo.llm_mark_stale("1001")
     assert repo.score_get("1001", watch.id)["llm_stale"] is True
 
-    _llm("1001", watch.id, verdict="watch", confidence=0.7, ai_score=66)
+    _llm("1001", watch.id, ai_delta=6, confidence=0.7)
     row = repo.score_get("1001", watch.id)
-    assert row["llm_stale"] is False and row["llm_verdict"] == "watch"
+    assert row["llm_stale"] is False and row["llm_ai_score"] == 6
 
-    # 失败不该把上一份好结论清掉
+    # 失败不该把上一份加减分清掉
     repo.score_set_llm("1001", watch.id, {"error": "HTTP 500"})
     row = repo.score_get("1001", watch.id)
-    assert row["llm_verdict"] == "watch" and row["llm"]["error"] == "HTTP 500"
+    assert row["llm_ai_score"] == 6 and row["llm"]["error"] == "HTTP 500"
 
 
 def test_score_upsert_persists_market_and_shift_marks_stale(fresh_db):
@@ -689,40 +688,40 @@ def test_score_upsert_persists_market_and_shift_marks_stale(fresh_db):
     assert repo.score_get("1001", watch.id)["llm_stale"] is True
 
 
-def test_items_list_order_ai_and_filters(fresh_db):
+def test_items_list_hides_mismatch_and_filters_ai(fresh_db):
     watch = _watch()
-    plan = (("buy", "buy", 70, 60), ("watch", "watch", 80, 70),
-            ("plain", None, None, 90), ("skip", "skip", 40, 60))
-    for item_id, verdict, ai_score, score in plan:
-        repo.item_upsert_card(_card(item_id, 2000))
-        _score(item_id, watch.id, score=score)
-        if verdict:
-            _llm(item_id, watch.id, verdict=verdict, confidence=0.8, ai_score=ai_score)
+    repo.item_upsert_card(_card("ok", 2000))
+    repo.score_upsert("ok", watch.id, ScoreResult(score=80, verdict="值得看", match_state="ok"))
+    _llm("ok", watch.id, ai_delta=4)
 
-    rows = repo.items_list(watch_id=watch.id, order="ai", limit=10)
-    assert [row["item_id"] for row in rows] == ["buy", "watch", "plain", "skip"]
+    repo.item_upsert_card(_card("absent", 2000))
+    repo.score_upsert("absent", watch.id, ScoreResult(score=70, verdict="值得看", match_state="absent"))
 
-    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="buy")] == ["buy"]
-    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="none")] == ["plain"]
-    assert repo.items_count(watch.id, ai="buy") == 1
+    repo.item_upsert_card(_card("plain", 2000))
+    repo.score_upsert("plain", watch.id, ScoreResult(score=90, verdict="强烈推荐", match_state="ok"))
 
-    repo.llm_mark_stale("watch")
-    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="stale")] == ["watch"]
+    repo.item_upsert_card(_card("conflict", 2000))
+    repo.score_upsert("conflict", watch.id, ScoreResult(score=40, verdict="放弃", match_state="conflict"))
 
-    # 冲突：规则分 70 却判 skip；规则分 40 却判 buy
-    repo.item_upsert_card(_card("conflict-a", 2000))
-    _score("conflict-a", watch.id, score=70)
-    _llm("conflict-a", watch.id, verdict="skip")
-    rows = repo.items_list(watch_id=watch.id, ai="conflict", limit=10)
-    assert [row["item_id"] for row in rows] == ["conflict-a"]
-    assert rows[0]["ai_conflict"] is True and "AI 判定放弃" in rows[0]["ai_conflict_reason"]
+    repo.item_upsert_card(_card("miss", 2000))
+    repo.score_upsert("miss", watch.id, ScoreResult(score=30, verdict="放弃", match_state="miss"))
+
+    rows = repo.items_list(watch_id=watch.id, order="score", limit=10)
+    assert [row["item_id"] for row in rows] == ["plain", "ok", "absent"]
+
+    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="none")] == ["plain", "absent"]
+    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="done")] == ["ok"]
+    assert repo.items_count(watch.id, ai="done") == 1
+
+    repo.llm_mark_stale("ok")
+    assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="stale")] == ["ok"]
 
 
 def test_pending_llm_picks_stale_rows(fresh_db):
     watch = _watch()
     repo.item_upsert_card(_card("1001"))
     _score("1001", watch.id, score=80)
-    _llm("1001", watch.id, verdict="buy")
+    _llm("1001", watch.id, ai_delta=4)
     assert repo.scores_pending_llm(watch.id, min_score=60) == []
 
     repo.llm_mark_stale("1001")
@@ -738,7 +737,7 @@ def test_migration_backfills_retail_price_from_basis(fresh_db):
     repo.item_upsert_card(_card("1001", price=55.0, title="狼蛛 S99 键盘"))
     repo.score_upsert("1001", watch.id, ScoreResult(score=79, verdict="值得看"))
     repo.score_set_llm("1001", watch.id, {
-        "verdict": "buy", "confidence": 0.8, "ai_score": 79,
+        "verdict": "buy", "confidence": 0.8, "ai_score": 79, "ai_delta": 4,
         "product_model": "狼蛛 S99 三模硅胶键盘",
         "product_model_confidence": 0.95, "product_year": 2024,
         "retail_price": None,

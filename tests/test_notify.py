@@ -19,7 +19,7 @@ def test_alert_contains_price_market_and_question():
         "discount_pct": 18.5,
         "reasons": ["比同规格 512G 中位价低 18.5%"],
         "flags": ["包邮"],
-        "llm": {"ask_seller": "电池健康还有多少？", "summary": "值得聊"},
+        "llm": {"ask_seller": "电池健康还有多少？", "summary": "值得聊", "ai_delta": 6},
     }
     title, body = format_alert(item, score)
     assert "88分" in title
@@ -28,6 +28,7 @@ def test_alert_contains_price_market_and_question():
     assert "低 19%" in body or "低 18%" in body
     assert "几乎全新" in body
     assert "电池健康还有多少" in body
+    assert "AI 加减：+6" in body
     assert "goofish.com/item" in body
 
 

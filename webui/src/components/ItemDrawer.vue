@@ -27,7 +27,6 @@ import {
   soldLabel,
   timeAgo,
   toneText,
-  verdictChip,
 } from '../lib/format'
 import BreakdownRow from './BreakdownRow.vue'
 import Drawer from './Drawer.vue'
@@ -109,7 +108,7 @@ const itemLink = computed(() =>
 )
 
 // 顺序与后端 BREAKDOWN_ORDER 一致；「整机」是旧数据里的键名，统一显示成「非整机」
-const breakdownOrder = ['价格', '成色', '卖家', '新鲜度', '竞争', '加分项', '风险', '匹配', '整机', '非整机', '封顶']
+const breakdownOrder = ['价格', '成色', '卖家', '新鲜度', '竞争', '加分项', '风险', '匹配', '整机', '非整机', 'AI', '封顶']
 const breakdownRows = computed(() =>
   breakdownOrder.flatMap((key) => {
     const value = breakdown.value[key]
@@ -129,17 +128,11 @@ const snapshotPoints = computed<ChartPoint[]>(() =>
     .map((snap) => ({ label: fmtStamp(snap.seen_at).slice(6), value: snap.price, volume: snap.want_cnt })),
 )
 
-const aiVerdict = computed(() => verdictChip(llm.value?.verdict))
 const aiStale = computed(() => Boolean(bestScore.value?.llm_stale ?? initialRow.value?.llm_stale))
-const aiConflictText = computed(() => {
-  const current = llm.value?.verdict
-  const ruleScore = score.value
-  if (!current || aiStale.value || ruleScore === null) return ''
-  if (current === 'skip' && ruleScore >= 65) return `规则分 ${ruleScore}（${verdict.value || '看好'}），AI 判定放弃`
-  if (current === 'buy' && ruleScore < 50) return `规则分只有 ${ruleScore}，AI 判定值得买`
-  return ''
+const aiDelta = computed(() => {
+  const value = llm.value?.ai_delta ?? bestScore.value?.llm_ai_score
+  return typeof value === 'number' ? value : null
 })
-const aiScore = computed(() => bestScore.value?.llm_ai_score ?? llm.value?.ai_score ?? null)
 const retailInfo = computed(() => {
   const data = llm.value
   if (!data) return null
@@ -170,23 +163,11 @@ const retailDiscountText = computed(() => {
   if (value === null || value === undefined) return ''
   return value >= 0 ? `比一手价低 ${value.toFixed(1)}%` : `高于一手价 ${Math.abs(value).toFixed(1)}%`
 })
-const aiScoreTitle = computed(() => {
-  const base = llm.value?.ai_score_base
-  const bonus = llm.value?.retail_bonus ?? 0
-  if (base === null || base === undefined || !bonus) return ''
-  return `AI 基础分 ${base}，一手折扣修正 ${bonus > 0 ? '+' : ''}${bonus}`
-})
 const discountLabel = computed(() => {
   const value = discount.value
   if (value === null || value === undefined) return ''
   return value >= 0 ? `低于下四分位 ${value.toFixed(1)}%` : `高于下四分位 ${Math.abs(value).toFixed(1)}%`
 })
-const chipTone: Record<string, string> = {
-  jade: 'border-jade/50 text-jade',
-  ochre: 'border-ochre/50 text-ochre',
-  red: 'border-red/50 text-red',
-  muted: 'border-line text-muted',
-}
 
 const feedback = ref<FeedbackValue>('')
 const saving = ref(false)
@@ -571,7 +552,7 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
         <div class="flex items-start justify-between gap-4">
           <div>
             <h3 class="text-[14.5px] font-semibold tracking-[-0.01em] text-ink">评分构成</h3>
-            <p class="mt-1 text-[11px] text-ink-2">价格 + 成色 + 卖家 + 新鲜度 + 竞争 + 加分 - 风险 - 匹配，最后统一封顶</p>
+            <p class="mt-1 text-[11px] text-ink-2">价格 + 成色 + 卖家 + 新鲜度 + 竞争 + 加分 - 风险 - 匹配 + AI，最后统一封顶</p>
           </div>
           <ScoreMark :score="score" :verdict="verdict" size="lg" stack />
         </div>
@@ -587,7 +568,7 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
           />
           <div class="mt-2 flex items-center justify-between border-t border-line pt-2 text-[11px]">
             <span class="text-ink-2">
-              规则总分 <span class="text-[9.5px] text-muted">含基础分，逐项相加后取整</span>
+              总分 <span class="text-[9.5px] text-muted">含基础分，逐项相加后取整</span>
             </span>
             <span class="num text-ink">{{ score }} 分</span>
           </div>
@@ -638,18 +619,11 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
               {{ llm?.model }}<template v-if="llm?.prompt_version"> · {{ llm?.prompt_version }}</template>
             </span>
             <span
-              v-if="llm && !llm.error"
-              class="rounded-full border px-2 py-[2px] text-[10px] leading-none"
-              :class="chipTone[aiVerdict.tone]"
-            >
-              {{ aiVerdict.label }}
-            </span>
-            <span
-              v-if="aiScore !== null"
+              v-if="aiDelta !== null && !llm?.error"
               class="num rounded-full border border-line px-2 py-[2px] text-[10px] leading-none text-ink-2"
-              :title="aiScoreTitle || 'AI 综合分，用于「AI 优先」排序'"
+              title="已并进总分的加减分"
             >
-              AI {{ aiScore }}
+              {{ aiDelta > 0 ? '+' : '' }}{{ aiDelta }}
             </span>
             <span
               v-if="llm?.images_used"
@@ -670,12 +644,7 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
 
         <div v-if="aiStale" class="mt-3 rounded-[10px] border border-ochre/40 bg-ochre/5 px-3 py-2">
           <p class="text-[11.5px] leading-relaxed text-ochre">
-            这条的 AI 结论已过期：价格、描述、成色或卖家信息变过。点右上角「重新复核」再判断，别拿旧结论做决定。
-          </p>
-        </div>
-        <div v-else-if="aiConflictText" class="mt-3 rounded-[10px] border border-line bg-paper-2 px-3 py-2">
-          <p class="text-[11.5px] leading-relaxed text-ink-2">
-            规则分与 AI 看法不一致：{{ aiConflictText }}。两边依据都在下面，看完再定。
+            这条的 AI 复核已过期：价格、描述、成色或卖家信息变过。点右上角「重新复核」再判断，过期加减分不会并进总分。
           </p>
         </div>
 
@@ -700,7 +669,7 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
                 v-if="retailInfo.bonus"
                 class="num rounded-full border px-2 py-[2px] text-[10px] leading-none"
                 :class="retailInfo.bonus > 0 ? 'border-jade/50 text-jade' : 'border-red/50 text-red'"
-                :title="`一手折扣对 AI 分的修正（上限 ±6）`"
+                :title="`一手折扣对 AI 加减分的修正（上限 ±6）`"
               >
                 折扣修正 {{ retailInfo.bonus > 0 ? '+' : '' }}{{ retailInfo.bonus }}
               </span>
@@ -878,11 +847,10 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
                 <div v-else class="max-w-[92%] rounded-[10px] rounded-bl-[3px] border border-line bg-paper-2 px-3 py-2">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span
-                      v-if="entry.payload?.verdict"
-                      class="rounded-full border px-1.5 py-[1px] text-[9.5px] leading-none"
-                      :class="chipTone[verdictChip(entry.payload.verdict).tone]"
+                      v-if="typeof entry.payload?.ai_delta === 'number'"
+                      class="num rounded-full border border-line px-1.5 py-[1px] text-[9.5px] leading-none text-ink-2"
                     >
-                      {{ verdictChip(entry.payload.verdict).label }}
+                      {{ entry.payload.ai_delta > 0 ? '+' : '' }}{{ entry.payload.ai_delta }}
                     </span>
                     <span class="text-[9.5px] text-muted">AI</span>
                   </div>

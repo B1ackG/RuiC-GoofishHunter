@@ -8,7 +8,7 @@
 
 | BossHunter | GooFishHunter | 默认 |
 | --- | --- | --- |
-| `executor/sender.py` 自动打招呼 | `Pipeline.auto_send_greetings()`：高分/AI buy 商品 → AI 个性化开场白 → 自动发送 | 关 |
+| `executor/sender.py` 自动打招呼 | `Pipeline.auto_send_greetings()`：合成分过线的商品 → AI 个性化开场白 → 自动发送 | 关 |
 | `executor/monitor.py` 监听 HR 回复 | `Pipeline.monitor_replies()`：只读抓 IM 会话 → 指纹去重 → 新回复提醒 | 开 |
 | `monitor._generate_auto_reply` AI 回复 | `messaging.generate_reply_suggestion()`：结合聊天记录生成建议草稿，**不自动发送** | 关 |
 
@@ -56,8 +56,7 @@ https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 
 - 商品在售（`sold_at IS NULL`）；
 - 卖家 ID 是明文数字；
-- 最新规则分 ≥ `chat_auto_send_min_score`（默认 85）；
-- 可选要求 AI 结论为 `buy`（默认要求）；
+- 最新合成分 ≥ `chat_auto_send_min_score`（默认 85）；规格写错 / 属性全未命中的不进候选；
 - `messages` 表里从来没给这个商品发过消息。
 
 话术来源：
@@ -106,8 +105,7 @@ https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 | `chat_monitor_lookback_hours` | `72` | 预留：历史会话回看窗口 |
 | `chat_auto_reply_enabled` | `1` | AI 自动生成回复建议（只读草稿） |
 | `chat_auto_send_enabled` | `0` | 自动给高分商品发开场白（写操作） |
-| `chat_auto_send_min_score` | `85` | 触发自动发送的最低规则分 |
-| `chat_auto_send_require_buy` | `1` | 是否要求 AI 结论为 buy |
+| `chat_auto_send_min_score` | `85` | 触发自动发送的最低合成分 |
 | `chat_auto_send_daily_limit` | `10` | 每天最多自动发几条 |
 | `chat_auto_send_interval_sec` | `300` | 两条自动发送之间的最小间隔 |
 | `chat_auto_reply_send_enabled` | `0` | 预留：采纳后是否允许程序代发（当前 UI 不启用） |

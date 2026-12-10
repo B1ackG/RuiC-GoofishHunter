@@ -131,7 +131,7 @@ def test_pipeline_adjudicates_when_notify_is_off(fresh_db, monkeypatch):
 
     async def fake_adjudicate(**kwargs):
         calls.append(kwargs["title"])
-        return {"verdict": "watch", "confidence": 0.7, "summary": "值得聊",
+        return {"ai_delta": 2, "confidence": 0.7, "summary": "值得聊",
                 "missing_info": [], "risks": [], "ask_seller": "电池健康？", "condition": "成色好"}
 
     monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
@@ -151,7 +151,7 @@ def test_pipeline_adjudicates_when_notify_is_off(fresh_db, monkeypatch):
     assert result["status"] == "ok"
     assert calls
     scored = repo.score_get("1001", watch.id)
-    assert scored["llm"]["verdict"] == "watch"
+    assert scored["llm"]["ai_delta"] == 2
 
 
 def test_pipeline_backfills_missing_llm_on_later_run(fresh_db, monkeypatch):
@@ -175,7 +175,7 @@ def test_pipeline_backfills_missing_llm_on_later_run(fresh_db, monkeypatch):
 
     async def fake_adjudicate(**kwargs):
         calls.append(kwargs["title"])
-        return {"verdict": "buy", "confidence": 0.8, "summary": "买",
+        return {"ai_delta": 6, "confidence": 0.8, "summary": "买",
                 "missing_info": [], "risks": [], "ask_seller": "能否验机", "condition": "几乎全新"}
 
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
@@ -183,7 +183,7 @@ def test_pipeline_backfills_missing_llm_on_later_run(fresh_db, monkeypatch):
     second = asyncio.run(pipeline.run_watch(watch.id))
     assert second["scored"] == 1
     assert calls
-    assert repo.score_get("1001", watch.id)["llm"]["verdict"] == "buy"
+    assert repo.score_get("1001", watch.id)["llm"]["ai_delta"] == 6
 
 
 def test_pipeline_marks_login_failure(fresh_db, monkeypatch):
@@ -294,7 +294,7 @@ def test_ai_review_is_manual_by_default(fresh_db, monkeypatch):
 
     async def fake_adjudicate(**kwargs):
         calls.append(kwargs["title"])
-        return {"verdict": "buy", "confidence": 0.8}
+        return {"ai_delta": 6, "confidence": 0.8}
 
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
     monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
@@ -320,17 +320,17 @@ def test_manual_adjudicate_single_item(fresh_db, monkeypatch):
 
     async def fake_adjudicate(**kwargs):
         calls.append(kwargs["price"])
-        return {"verdict": "buy", "confidence": 0.8, "summary": "值得",
+        return {"ai_delta": 6, "confidence": 0.8, "summary": "值得",
                 "missing_info": [], "risks": [], "ask_seller": "能验机吗", "condition": "好"}
 
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
     monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
     pipeline = Pipeline(hub=FakeHub())
     result = asyncio.run(pipeline.adjudicate_item("1001"))
-    assert result["llm"]["verdict"] == "buy"
+    assert result["llm"]["ai_delta"] == 6
     assert result["watch_id"] == watch.id
     assert calls == [2200]
-    assert repo.score_get("1001", watch.id)["llm"]["verdict"] == "buy"
+    assert repo.score_get("1001", watch.id)["llm"]["ai_delta"] == 6
 
 
 def test_adjudicate_followup_persists_and_passes_history(fresh_db, monkeypatch):
@@ -341,7 +341,7 @@ def test_adjudicate_followup_persists_and_passes_history(fresh_db, monkeypatch):
 
     async def fake_adjudicate(**kwargs):
         calls.append(kwargs)
-        return {"verdict": "buy", "confidence": 0.9, "summary": "卖家回复可信，可以聊",
+        return {"ai_delta": 6, "confidence": 0.9, "summary": "卖家回复可信，可以聊",
                 "ask_seller": "能约验机吗"}
 
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
@@ -349,7 +349,7 @@ def test_adjudicate_followup_persists_and_passes_history(fresh_db, monkeypatch):
     pipeline = Pipeline(hub=FakeHub())
 
     first = asyncio.run(pipeline.adjudicate_followup("1001", "无拆修，电池 92%", watch.id))
-    assert first["llm"]["verdict"] == "buy"
+    assert first["llm"]["ai_delta"] == 6
     assert [row["role"] for row in first["followups"]] == ["seller", "ai"]
     assert calls[0]["seller_reply"] == "无拆修，电池 92%"
     assert calls[0]["history"] == []
@@ -358,7 +358,7 @@ def test_adjudicate_followup_persists_and_passes_history(fresh_db, monkeypatch):
     assert len(second["followups"]) == 4
     # 历史里包含上一轮复核（AI）+ 第一轮卖家回复 + AI 回答
     assert [row["role"] for row in calls[1]["history"]] == ["ai", "seller", "ai"]
-    assert repo.score_get("1001", watch.id)["llm"]["verdict"] == "buy"
+    assert repo.score_get("1001", watch.id)["llm"]["ai_delta"] == 6
 
 
 def test_adjudicate_followup_rejects_empty_text(fresh_db):
@@ -395,12 +395,12 @@ def test_manual_adjudicate_passes_market_track_and_competitors(fresh_db, monkeyp
 
     async def fake_adjudicate(**kwargs):
         seen.update(kwargs)
-        return {"verdict": "watch", "confidence": 0.7}
+        return {"ai_delta": 0, "confidence": 0.7}
 
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
     monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
     result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_item("1001"))
-    assert result["llm"]["verdict"] == "watch"
+    assert result["llm"]["ai_delta"] == 0
     assert seen["market"].p75 == 2800 and seen["market"].basis.startswith("同规格")
     assert seen["track"]["samples"] == 1
     assert len(seen["competitors"]) == 4
@@ -430,13 +430,13 @@ def test_manual_adjudicate_passes_watch_criteria_and_seller_profile(fresh_db, mo
 
     async def fake_adjudicate(**kwargs):
         seen.update(kwargs)
-        return {"verdict": "watch", "confidence": 0.7}
+        return {"ai_delta": 0, "confidence": 0.7}
 
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
     monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
     monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: ProfileAPI([]))
     result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_item("1001"))
-    assert result["llm"]["verdict"] == "watch"
+    assert result["llm"]["ai_delta"] == 0
     assert seen["criteria"].startswith("必须满足")
     assert seen["seller"].profile_summary.startswith("抽样")
     cached = repo.seller_get("encrypted")
@@ -448,13 +448,13 @@ def test_batch_adjudicate_skips_fresh_and_reviews_stale(fresh_db, monkeypatch):
     for item_id in ("fresh", "stale"):
         repo.item_upsert_card(_card(item_id, 2200))
         repo.score_upsert(item_id, watch.id, ScoreResult(score=80, verdict="值得看"))
-        repo.score_set_llm(item_id, watch.id, {"verdict": "buy", "confidence": 0.8})
+        repo.score_set_llm(item_id, watch.id, {"ai_delta": 4, "confidence": 0.8})
     repo.llm_mark_stale("stale")
     calls = []
 
     async def fake_adjudicate(**kwargs):
         calls.append(kwargs["item"]["item_id"])
-        return {"verdict": "watch", "confidence": 0.6}
+        return {"ai_delta": 0, "confidence": 0.6}
 
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
     monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
@@ -470,7 +470,7 @@ def test_batch_adjudicate_skips_fresh_and_reviews_stale(fresh_db, monkeypatch):
     assert result["started"] is True and result["queued"] == 1
     assert calls == ["stale"]
     row = repo.score_get("stale", watch.id)
-    assert row["llm_verdict"] == "watch" and row["llm_stale"] is False
+    assert row["llm_ai_score"] == 0 and row["llm_stale"] is False
 
 
 def test_batch_adjudicate_no_candidates(fresh_db, monkeypatch):
@@ -478,7 +478,7 @@ def test_batch_adjudicate_no_candidates(fresh_db, monkeypatch):
     watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
     repo.item_upsert_card(_card("1001", 2200))
     repo.score_upsert("1001", watch.id, ScoreResult(score=80, verdict="值得看"))
-    repo.score_set_llm("1001", watch.id, {"verdict": "buy", "confidence": 0.8})
+    repo.score_set_llm("1001", watch.id, {"ai_delta": 4, "confidence": 0.8})
     result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_batch(["1001"]))
     assert result["started"] is False and result["queued"] == 0
 
@@ -794,22 +794,35 @@ def test_run_watch_reports_backlog_instead_of_scoring_everything(fresh_db, monke
     assert repo.queue_counts(watch.id)["pending"] == 3
 
 
-# --------------------------------------------------------------------------- 告警门控
-def _notify_fixture(watch, item_id, price, verdict=None, confidence=0.8):
+# --------------------------------------------------------------------------- 告警：只看合成分
+def _notify_fixture(watch, item_id, price, score=80):
     repo.item_upsert_card(_card(item_id, price))
-    repo.score_upsert(item_id, watch.id, ScoreResult(score=80, verdict="强烈推荐"))
-    if verdict:
-        repo.score_set_llm(item_id, watch.id, {"verdict": verdict, "confidence": confidence})
+    repo.score_upsert(item_id, watch.id, ScoreResult(score=score, verdict="强烈推荐"))
     item = repo.item_get(item_id)
-    score = {"score": 80, "verdict": "强烈推荐", "reasons": [], "flags": [],
+    payload = {"score": score, "verdict": "强烈推荐", "reasons": [], "flags": [],
              "breakdown": {}, "discount_pct": None, "market_median": None, "market_count": 0}
-    return {"item": item, "score": score}
+    return {"item": item, "score": payload}
 
 
-def test_notify_gate_drops_confident_skip(fresh_db, monkeypatch):
+def test_notify_sends_when_merged_score_passes(fresh_db, monkeypatch):
     watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
                                     min_score=60, notify=True))
-    entry = _notify_fixture(watch, "1001", 2200, verdict="skip", confidence=0.8)
+    entry = _notify_fixture(watch, "1001", 2200, score=80)
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"console": True}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
+    assert len(sent) == 1 and len(calls) == 1
+
+
+def test_notify_skips_when_merged_score_below_min(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
+                                    min_score=60, notify=True))
+    entry = _notify_fixture(watch, "1002", 2100, score=40)
     calls = []
 
     async def fake_send(title, body, settings):
@@ -821,58 +834,12 @@ def test_notify_gate_drops_confident_skip(fresh_db, monkeypatch):
     assert sent == [] and calls == []
 
 
-def test_notify_gate_keeps_low_confidence_skip(fresh_db, monkeypatch):
-    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
-                                    min_score=60, notify=True))
-    entry = _notify_fixture(watch, "1002", 2100, verdict="skip", confidence=0.4)
-    calls = []
-
-    async def fake_send(title, body, settings):
-        calls.append(title)
-        return {"console": True}
-
-    monkeypatch.setattr("hunter.pipeline.send", fake_send)
-    sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
-    assert len(sent) == 1 and len(calls) == 1
-
-
-def test_notify_gate_passes_items_without_llm(fresh_db, monkeypatch):
-    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
-                                    min_score=60, notify=True))
-    entry = _notify_fixture(watch, "1003", 2000)
-    calls = []
-
-    async def fake_send(title, body, settings):
-        calls.append(title)
-        return {"console": True}
-
-    monkeypatch.setattr("hunter.pipeline.send", fake_send)
-    sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
-    assert len(sent) == 1 and len(calls) == 1
-
-
-def test_notify_gate_can_be_disabled(fresh_db, monkeypatch):
-    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
-                                    min_score=60, notify=True))
-    entry = _notify_fixture(watch, "1004", 1900, verdict="skip", confidence=0.9)
-    repo.settings_set({"llm_gate_alerts": "0"})
-    calls = []
-
-    async def fake_send(title, body, settings):
-        calls.append(title)
-        return {"console": True}
-
-    monkeypatch.setattr("hunter.pipeline.send", fake_send)
-    sent = asyncio.run(Pipeline(hub=FakeHub())._notify(watch, [entry]))
-    assert len(sent) == 1 and len(calls) == 1
-
-
 def test_web_price_fallback_fills_missing_retail(monkeypatch):
     from hunter.scoring import llm, websearch
 
     pipeline = Pipeline(hub=FakeHub())
     payload = {
-        "verdict": "buy", "ai_score": 70,
+        "ai_delta": 4, "ai_delta_base": 4,
         "product_model": "狼途 GK65", "product_model_confidence": 0.85,
         "retail_price": None, "retail_confidence": 0.2,
     }
@@ -904,8 +871,8 @@ def test_web_price_fallback_fills_missing_retail(monkeypatch):
     assert result["retail_used"] is True
     assert result["retail_price_source"] == "web"
     assert result["retail_price_url"] == "https://item.jd.com/1"
-    assert result["ai_score_base"] == 70
-    assert result["ai_score"] == 70
+    assert result["ai_delta_base"] == 4
+    assert result["ai_delta"] == 4
     assert messages and "联网查价" in messages[0]
 
 
@@ -913,7 +880,7 @@ def test_web_price_fallback_keeps_payload_when_search_fails(monkeypatch):
     from hunter.scoring import websearch
 
     pipeline = Pipeline(hub=FakeHub())
-    payload = {"verdict": "buy", "ai_score": 70, "product_model": "狼途 GK65",
+    payload = {"ai_delta": 4, "product_model": "狼途 GK65",
                "product_model_confidence": 0.85, "retail_price": None}
 
     async def boom(query, settings, **kwargs):
@@ -926,14 +893,14 @@ def test_web_price_fallback_keeps_payload_when_search_fails(monkeypatch):
         payload, {"item_id": "1", "title": "狼途 GK65", "price": 55}, {},
     ))
     assert result["retail_price"] is None
-    assert result["ai_score"] == 70
+    assert result["ai_delta"] == 4
 
 
 def test_web_price_fallback_skips_accessory(monkeypatch):
     from hunter.scoring import websearch
 
     pipeline = Pipeline(hub=FakeHub())
-    payload = {"verdict": "buy", "ai_score": 70, "product_model": "iPhone 15 保护壳",
+    payload = {"ai_delta": 4, "product_model": "iPhone 15 保护壳",
                "product_model_confidence": 0.9, "retail_price": None}
     called = {"n": 0}
 

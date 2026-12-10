@@ -127,10 +127,12 @@ export interface Watch extends WatchInput {
 }
 
 export interface LlmResult {
-  verdict?: 'buy' | 'watch' | 'skip' | string
   confidence?: number
+  ai_delta?: number | null
+  ai_delta_base?: number | null
+  hard?: boolean
   ai_score?: number | null
-  /** 一手折扣修正前的模型原始分 */
+  /** 一手折扣修正前的模型原始加减分 */
   ai_score_base?: number | null
   /** 模型认出的型号（品牌+系列+代数+存储配置） */
   product_model?: string | null
@@ -215,14 +217,13 @@ export interface ItemRow {
   reasons_json?: string[] | null
   breakdown_json?: Record<string, number> | null
   llm?: LlmResult | null
-  llm_verdict?: 'buy' | 'watch' | 'skip' | null
+  llm_verdict?: string | null
   llm_confidence?: number | null
   llm_ai_score?: number | null
   llm_stale?: boolean
   llm_at?: string | null
   llm_error?: string | null
-  ai_conflict?: boolean
-  ai_conflict_reason?: string
+  match_state?: string | null
   score_watch?: number | null
 }
 
@@ -245,9 +246,10 @@ export interface ScoreRecord {
   reasons_json: string[] | null
   llm_json: string | null
   llm: LlmResult | null
-  llm_verdict?: 'buy' | 'watch' | 'skip' | null
+  llm_verdict?: string | null
   llm_confidence?: number | null
   llm_ai_score?: number | null
+  match_state?: string | null
   llm_stale?: boolean
   llm_at?: string | null
   llm_error?: string | null
@@ -591,10 +593,10 @@ export interface ItemsQuery {
   search?: string
   limit?: number
   offset?: number
-  order?: 'ai' | 'score' | 'new' | 'publish' | 'price' | 'discount'
+  order?: 'score' | 'new' | 'publish' | 'price' | 'discount' | 'ai'
   feedback?: string
   include_gone?: boolean
-  ai?: '' | 'buy' | 'watch' | 'skip' | 'none' | 'stale' | 'conflict'
+  ai?: '' | 'none' | 'stale' | 'done'
 }
 
 export function getItems(

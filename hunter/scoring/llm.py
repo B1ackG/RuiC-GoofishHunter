@@ -1,12 +1,11 @@
-"""AI 复核：默认在商品详情里手动触发，单条判断值不值得聊。
+"""AI 复核：默认在商品详情里手动触发，输出加减分并进总分。
 
-喂给模型的不是「标题 + 描述」两行字，而是商品事实、卖家画像、市场口径、
-同规格竞品明细、价格轨迹、热度和规则分；输出除结论外还有 0-100 的 ai_score，
-用于商品库的「AI 优先」排序。模型还要先认出型号，再给同配置的全新一手价，
-服务端据此复算折扣率，并按一个很小的档位修正 AI 分（见 scoring/retail.py）。
+喂给模型的是商品事实、卖家画像、市场口径、同规格竞品、价格轨迹、热度和规则分。
+模型只评价格、成色、卖家和实拍图，给出 ai_delta；不另给 buy/watch/skip 结论。
+一手价折扣由服务端折进同一条加减分（见 scoring/retail.py）。
 
 打开「自动复核」后才会每轮挑头部候选批量跑。输出强制 JSON、字段强校验；
-AI 是加分项，不是单点故障。
+没配 AI 时规则分照常工作。
 """
 from __future__ import annotations
 
@@ -21,9 +20,10 @@ import httpx
 
 from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo
 from hunter.scoring import retail, websearch
+from hunter.scoring.rules import AI_DELTA_MAX, clamp_ai_delta
 
-# v5：一手价字段与折扣修正。之后只调整措辞和口径兜底，旧结论仍兼容，不再升版本。
-PROMPT_VERSION = "hunter-adj-5"
+# v6：AI 输出加减分并进总分，不再给独立 buy/watch/skip 结论。
+PROMPT_VERSION = "hunter-adj-6"
 MIN_SCORE = 60
 MAX_TOKENS = 2600
 LLM_TIMEOUT = 75
@@ -31,11 +31,12 @@ MAX_COMPETITORS = 6
 MAX_IMAGES = 5
 MAX_DESC_CHARS = 1800
 MAX_PROMPT_CHARS = 6000
-SKIP_GATE_MIN_CONF = 0.6
 COMPETITOR_DAYS = 30
 
-SYSTEM = """你是二手数码的老买家兼议价顾问。你的任务不是复述参数，而是判断：
-这个价格 + 这条描述 + 这个卖家，值不值得去聊、该出多少钱、有什么一票否决的硬伤。
+SYSTEM = """你是二手数码的老买家兼议价顾问。规则分已经算过价格偏离、成色标签、卖家画像、
+新鲜度和字面风险；你只补充规则看不到的部分：描述/实拍里的真实成色、价格是否真划算、
+卖家像不像个人、有没有一票否决的硬伤。
+不要复述规则分，也不要因为「刚上架」或「漏写了某个属性」加减分——漏写只是卖家懒，不是否决项。
 如果用户随消息附了商品实拍图，必须核对图片与文字是否一致（外观、接口、屏幕、拆修痕迹）；
 图片看不清或没有图就直说，不要编造型号、成色或瑕疵。
 先认机器再估价：从标题、描述和实拍图（包装盒、机身标识、设置页）确认品牌 + 系列 + 代数 + 存储配置，
@@ -44,22 +45,22 @@ SYSTEM = """你是二手数码的老买家兼议价顾问。你的任务不是�
 卖家填的「原价」不可信，二手竞品价、配件价也不能当一手价。
 如果口径里写了价格，retail_price 必须填同一个数字；约数也填数字（在口径里注明「约」），
 不要只在文字里写价、把数字字段留空。
-一手价用于判断「现价比全新低多少」：折扣率由系统单独折算成 AI 分修正，你在 ai_score 里不要重复加减；
-判定结论可以参考它，但老机型折得深是正常折旧，新机型接近一手价才说明不划算。
-ai_score 仍以成色、风险、卖家和市场行情为主。
-如果附了卖家回复，要判断对方是否正面回答了问题、有没有前后矛盾，并据此更新结论。
+一手价折扣由系统另算并折进 ai_delta，你在 ai_delta 里不要重复加减折扣。
+老机型折得深是正常折旧，新机型接近一手价才说明不划算。
+如果附了卖家回复，要判断对方是否正面回答了问题、有没有前后矛盾，并据此更新加减分。
 如果【本关注标准】不是「没有单独标准」，必须优先遵守其中的必须满足和一票否决。
-判定口径：
-- buy：价格明显低于同规格行情，且没有硬伤，可以直接聊；
-- watch：有疑点或价格一般，值得问清楚再决定；
-- skip：存在硬伤（进水/大修/有锁/非原装/货不对板）或价格明显不划算。
-信息不足时优先 watch，不要为了凑结论给 buy。只输出 JSON，不要任何解释文字。"""
+ai_delta 口径（整数，最终会被裁到 -20～+12）：
+- 正数：价格明显划算、成色好过标注、卖家像靠谱个人、实拍对得上；
+- 0：信息和规则分差不多，没有额外把握；
+- 负数：成色名不副实、价格不划算、卖家像商家、实拍有疑点；
+- hard=true：图里或描述确认进水/大修/有锁/非原装/货不对板，一票否决。
+信息不足时优先给 0 或小幅负数，不要为了凑分给大额正分。只输出 JSON，不要任何解释文字。"""
 
 USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
 {{
-  "verdict": "buy | watch | skip",
+  "ai_delta": -20到12的整数,
+  "hard": false,
   "confidence": 0.0-1.0,
-  "ai_score": 0-100,
   "product_model": "品牌+系列+代数+存储配置；认不出填 null",
   "product_model_confidence": 0.0-1.0,
   "product_year": 发布年份整数或 null,
@@ -72,7 +73,7 @@ USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
   "missing_info": ["必须问卖家才能确认的信息"],
   "risks": ["描述或图片里可能藏着的风险"],
   "ask_seller": "下一句该问什么（一句话，具体）",
-  "summary": "给买家的一句话结论"
+  "summary": "给买家的一句话说明"
 }}
 
 【商品】
@@ -85,7 +86,7 @@ USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
 先认型号，再给同配置全新整机价；认不出就填 null，别拿卖家填的原价或二手竞品价顶替。
 价格必须填进 retail_price；口径里写了价，数字字段就不能是 null。
 折扣率 =（一手价 − 标价）/ 一手价，只作旁证：老机型折得深正常，新机型接近一手价要警惕；
-AI 分的折扣修正由系统另算，不要在 ai_score 里重复加减。
+折扣修正由系统折进 ai_delta，不要在 ai_delta 里重复加减。
 
 【卖家】
 {seller_block}
@@ -370,7 +371,7 @@ def _score_block(result: ScoreResult) -> str:
         parts.append("依据：" + "；".join(str(reason) for reason in reasons[:6]))
     if isinstance(flags, list) and flags:
         parts.append("标记：" + "、".join(str(flag) for flag in flags[:6]))
-    parts.append("规则分不含描述语义，请结合上面的证据自行加权")
+    parts.append("规则分已含价格/成色标签/卖家/新鲜度/字面风险；你只补充描述和实拍里规则看不到的部分")
     return "\n".join(parts)
 
 
@@ -567,13 +568,9 @@ def parse_json(text: str) -> Optional[dict]:
 
 
 # --------------------------------------------------------------------------- 输出强校验
-_VERDICT_SYNONYMS = {
-    "buy": "buy", "买": "buy", "值得买": "buy", "值得": "buy", "推荐": "buy",
-    "watch": "watch", "观察": "watch", "再观察": "watch", "观望": "watch", "再看看": "watch",
-    "skip": "skip", "放弃": "skip", "不买": "skip", "跳过": "skip",
-}
 _LIST_FIELDS = ("missing_info", "risks", "image_findings")
 _TEXT_FIELDS = ("condition", "ask_seller", "summary", "reply_analysis")
+_TRUE = {"1", "true", "yes", "y", "hard", "是", "真"}
 
 
 def _clamp(value: Any, low: float, high: float, cast=float) -> Optional[float]:
@@ -584,20 +581,60 @@ def _clamp(value: Any, low: float, high: float, cast=float) -> Optional[float]:
     return max(low, min(high, number))
 
 
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in _TRUE
+
+
+def apply_retail_delta(payload: dict) -> dict:
+    """把一手折扣 ±6 折进 ai_delta，再裁到 [-20, +12]。"""
+    updated = dict(payload)
+    hard = bool(updated.get("hard"))
+    base = updated.get("ai_delta_base")
+    if base is None:
+        base = updated.get("ai_delta")
+    if base is None:
+        updated["ai_delta"] = None
+        return updated
+    bonus = int(updated.get("retail_bonus") or 0) if updated.get("retail_used") else 0
+    updated["ai_delta_base"] = int(base)
+    updated["ai_delta"] = clamp_ai_delta(int(base) + bonus, hard=hard)
+    return updated
+
+
+def contribution(payload: Optional[dict], *, stale: bool = False) -> tuple[int, bool]:
+    """未过期且带 ai_delta 的复核才并进总分；旧结论（只有 verdict）忽略。"""
+    if stale or not payload or payload.get("error"):
+        return 0, False
+    if payload.get("ai_delta") is None:
+        return 0, False
+    hard = _as_bool(payload.get("hard"))
+    return clamp_ai_delta(payload.get("ai_delta"), hard=hard), hard
+
+
 def normalize_payload(parsed: dict, *, model: str,
                       price: Optional[float] = None) -> dict:
     """把模型的自由输出收敛成前端和决策层能直接用的结构。"""
     payload = dict(parsed)
-    raw_verdict = str(payload.get("verdict") or "").strip()
-    verdict = _VERDICT_SYNONYMS.get(raw_verdict.lower()) or _VERDICT_SYNONYMS.get(raw_verdict, "")
-    if not verdict:
-        payload["verdict"] = ""
-        payload["invalid_verdict"] = raw_verdict
-        payload["error"] = f"模型返回的 verdict 不在枚举内: {raw_verdict or '空'}"
-    else:
-        payload["verdict"] = verdict
+    payload.pop("verdict", None)
+    payload.pop("invalid_verdict", None)
     payload["confidence"] = _clamp(payload.get("confidence"), 0.0, 1.0) or 0.0
-    payload["ai_score"] = _clamp(payload.get("ai_score"), 0, 100, cast=int)
+    payload["hard"] = _as_bool(payload.get("hard"))
+    raw_delta = payload.get("ai_delta")
+    if raw_delta is None and payload.get("ai_score") is not None:
+        # 旧模型偶发仍给 0-100 分：映射成加减分，避免整次复核作废
+        score = _clamp(payload.get("ai_score"), 0, 100, cast=int)
+        raw_delta = 0 if score is None else int(round((score - 50) * AI_DELTA_MAX / 50))
+    if raw_delta is None:
+        payload["ai_delta"] = None
+        payload["error"] = "模型没有返回 ai_delta"
+    else:
+        payload["ai_delta"] = clamp_ai_delta(raw_delta, hard=payload["hard"])
+        payload["ai_delta_base"] = payload["ai_delta"]
+        payload.pop("error", None)
     for key in _LIST_FIELDS:
         values = payload.get(key)
         if not isinstance(values, list):
@@ -613,15 +650,10 @@ def normalize_payload(parsed: dict, *, model: str,
         if payload.get(key) is not None:
             payload[key] = str(payload[key]).strip()[:300]
 
-    # 一手价与折扣：折扣率由服务端按现价重算，模型只负责认型号和给价。
+    # 一手价与折扣：折扣率由服务端按现价重算，折进同一条 ai_delta。
     retail_info = retail.annotate(payload, price)
     payload.update(retail_info)
-    base_score = payload.get("ai_score")
-    if base_score is not None:
-        payload["ai_score_base"] = base_score
-        bonus = retail_info.get("retail_bonus") or 0
-        if bonus:
-            payload["ai_score"] = int(max(0, min(100, base_score + bonus)))
+    payload = apply_retail_delta(payload)
 
     payload["prompt_version"] = PROMPT_VERSION
     payload["model"] = model

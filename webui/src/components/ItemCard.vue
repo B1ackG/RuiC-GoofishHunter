@@ -2,8 +2,6 @@
 import { computed } from 'vue'
 import type { FeedbackValue, ItemRow } from '../api'
 import {
-  aiBadge,
-  aiBadgeClass,
   dealRef,
   fmtMoney,
   labelsOf,
@@ -36,7 +34,6 @@ const chips = computed(() => {
 })
 
 const risks = computed(() => riskFlagsOf(props.item, 2))
-const ai = computed(() => aiBadge(props.item.llm_verdict, props.item.llm_stale))
 
 function feedbackClass(value: string): string {
   if (props.item.feedback !== value) {
@@ -93,21 +90,6 @@ function feedbackClass(value: string): string {
     <div class="mt-3 flex flex-wrap gap-1.5">
       <span v-for="chip in chips" :key="chip" class="rounded-full border border-line bg-raise px-2 py-0.5 text-[10px] text-ink-2">
         {{ chip }}
-      </span>
-      <span
-        v-if="item.llm_verdict || item.llm_stale"
-        class="rounded-full border px-2 py-0.5 text-[10px]"
-        :class="aiBadgeClass(ai.tone)"
-        :title="ai.title"
-      >
-        {{ ai.label }}
-      </span>
-      <span
-        v-if="item.ai_conflict"
-        class="rounded-full border border-red/50 px-2 py-0.5 text-[10px] text-red"
-        :title="item.ai_conflict_reason"
-      >
-        与规则冲突
       </span>
       <span
         v-for="flag in risks"

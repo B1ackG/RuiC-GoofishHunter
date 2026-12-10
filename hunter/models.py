@@ -191,6 +191,7 @@ class ScoreResult:
     market: Optional[MarketStats] = None
     spec_key: str = ""
     discount_pct: Optional[float] = None
+    match_state: str = "ok"        # ok | absent | conflict | miss
 
 
 def _first_int(text: str) -> Optional[int]:

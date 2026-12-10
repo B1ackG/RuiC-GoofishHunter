@@ -73,7 +73,7 @@ class _FakeClient:
     async def post(self, url, json=None, headers=None):
         _FakeClient.last_body = json
         return _FakeResponse({
-            "choices": [{"message": {"content": '{"verdict":"skip","confidence":0.9,"summary":"漏液","missing_info":[],"risks":[],"ask_seller":"能通电吗","condition":"面板坏了"}'}}],
+            "choices": [{"message": {"content": '{"ai_delta":-8,"hard":true,"confidence":0.9,"summary":"漏液","missing_info":[],"risks":[],"ask_seller":"能通电吗","condition":"面板坏了"}'}}],
         })
 
 
@@ -94,7 +94,8 @@ def test_adjudicate_writes_json_and_disables_thinking(monkeypatch):
         result=ScoreResult(score=80, verdict="强烈推荐"),
         settings=settings,
     ))
-    assert payload["verdict"] == "skip"
+    assert payload["ai_delta"] == -8
+    assert payload["hard"] is True
     assert _FakeClient.last_body["thinking"] == {"type": "disabled"}
 
 
@@ -194,8 +195,8 @@ def test_prompt_budget_trims_competitors_before_desc():
     assert "（竞品过多，已省略）" in prompt
 
 
-def test_prompt_version_is_v5():
-    assert llm.PROMPT_VERSION == "hunter-adj-5"
+def test_prompt_version_is_v6():
+    assert llm.PROMPT_VERSION == "hunter-adj-6"
 
 
 def test_prompt_asks_for_model_and_retail_price():
@@ -203,13 +204,14 @@ def test_prompt_asks_for_model_and_retail_price():
     assert "【一手价】" in prompt
     assert "product_model" in prompt and "retail_price" in prompt
     assert "retail_confidence" in prompt
+    assert "ai_delta" in prompt
     assert "原价（卖家填，不可信）" in prompt
     assert "数字字段就不能是 null" in prompt
 
 
 def test_retail_discount_is_computed_from_price():
     payload = llm.normalize_payload(
-        {"verdict": "buy", "confidence": 0.8, "ai_score": 78,
+        {"ai_delta": 4, "confidence": 0.8,
          "product_model": "vivo X200 Pro 16+512",
          "product_model_confidence": 0.9,
          "product_year": 2024,
@@ -222,13 +224,13 @@ def test_retail_discount_is_computed_from_price():
     assert payload["retail_discount_pct"] == 58.5
     assert payload["retail_bonus"] == 2
     assert payload["retail_used"] is True
-    assert payload["ai_score_base"] == 78
-    assert payload["ai_score"] == 80
+    assert payload["ai_delta_base"] == 4
+    assert payload["ai_delta"] == 6
 
 
 def test_retail_discount_ignored_when_confidence_low():
     payload = llm.normalize_payload(
-        {"verdict": "watch", "ai_score": 70,
+        {"ai_delta": 4,
          "product_model": "某机", "product_model_confidence": 0.3,
          "retail_price": 5000, "retail_confidence": 0.9},
         model="m", price=2000,
@@ -237,35 +239,35 @@ def test_retail_discount_ignored_when_confidence_low():
     assert payload["retail_bonus"] == 0
     assert payload["retail_used"] is False
     assert "置信度" in payload["retail_note"]
-    assert payload["ai_score"] == 70
+    assert payload["ai_delta"] == 4
 
 
-def test_retail_missing_price_keeps_ai_score():
+def test_retail_missing_price_keeps_ai_delta():
     payload = llm.normalize_payload(
-        {"verdict": "watch", "ai_score": 70}, model="m", price=2000,
+        {"ai_delta": 4}, model="m", price=2000,
     )
     assert payload["retail_price"] is None
     assert payload["retail_discount_pct"] is None
     assert payload["retail_bonus"] == 0
     assert payload["retail_used"] is False
-    assert payload["ai_score"] == 70
+    assert payload["ai_delta"] == 4
 
 
 def test_retail_above_asking_price_penalizes():
     payload = llm.normalize_payload(
-        {"verdict": "skip", "ai_score": 60,
+        {"ai_delta": 0,
          "product_model": "iPhone 15 128G", "product_model_confidence": 0.9,
          "retail_price": 2000, "retail_confidence": 0.9},
         model="m", price=2200,
     )
     assert payload["retail_discount_pct"] == -10.0
     assert payload["retail_bonus"] == -6
-    assert payload["ai_score"] == 54
+    assert payload["ai_delta"] == -6
 
 
 def test_retail_price_out_of_range_is_ignored():
     payload = llm.normalize_payload(
-        {"verdict": "watch", "ai_score": 70,
+        {"ai_delta": 2,
          "product_model": "x", "product_model_confidence": 0.9,
          "retail_price": 20, "retail_confidence": 0.9},
         model="m", price=100,
@@ -274,28 +276,27 @@ def test_retail_price_out_of_range_is_ignored():
     assert payload["retail_bonus"] == 0
 
 
-def test_retail_without_ai_score_does_not_crash():
+def test_retail_without_ai_delta_does_not_crash():
     payload = llm.normalize_payload(
-        {"verdict": "watch",
-         "product_model": "x", "product_model_confidence": 0.9,
+        {"product_model": "x", "product_model_confidence": 0.9,
          "retail_price": 1000, "retail_confidence": 0.9},
         model="m", price=400,
     )
-    assert payload["ai_score"] is None
+    assert payload["ai_delta"] is None
     assert payload["retail_discount_pct"] == 60.0
     assert payload["retail_bonus"] == 4
 
 
-def test_retail_bonus_clamps_ai_score():
+def test_retail_bonus_clamps_ai_delta():
     payload = llm.normalize_payload(
-        {"verdict": "buy", "ai_score": 98,
+        {"ai_delta": 10,
          "product_model": "x", "product_model_confidence": 0.9,
          "retail_price": 10000, "retail_confidence": 0.9},
         model="m", price=1000,
     )
     assert payload["retail_discount_pct"] == 90.0
     assert payload["retail_bonus"] == 6
-    assert payload["ai_score"] == 100
+    assert payload["ai_delta"] == 12
 
 
 def test_prompt_includes_criteria_and_seller_story():
@@ -351,7 +352,7 @@ def test_request_includes_image_parts():
 
 def test_normalize_image_fields():
     payload = llm.normalize_payload(
-        {"verdict": "watch", "image_findings": ["边缘有磕碰", "边缘有磕碰", ""],
+        {"ai_delta": 0, "image_findings": ["边缘有磕碰", "边缘有磕碰", ""],
          "reply_analysis": "  卖家回避了拆修问题  "},
         model="m",
     )
@@ -368,7 +369,7 @@ def test_adjudicate_falls_back_to_text_when_vision_rejected(monkeypatch):
             if calls["n"] == 1:
                 return _FakeResponse({"error": "image not supported"}, status=400)
             return _FakeResponse({"choices": [{"message": {
-                "content": '{"verdict":"watch","confidence":0.7}'
+                "content": '{"ai_delta":0,"confidence":0.7}'
             }}]})
 
     monkeypatch.setattr(httpx, "AsyncClient", VisionUnsupported)
@@ -380,47 +381,45 @@ def test_adjudicate_falls_back_to_text_when_vision_rejected(monkeypatch):
         images=["data:image/jpeg;base64,AAA"],
     ))
     assert calls["n"] == 2
-    assert payload["verdict"] == "watch"
+    assert payload["ai_delta"] == 0
     assert payload["vision_fallback"] is True
     assert payload["images_used"] == 0
 
 
 # --------------------------------------------------------------------------- 强校验
-def test_normalize_clamps_confidence_and_ai_score():
+def test_normalize_clamps_confidence_and_ai_delta():
     payload = llm.normalize_payload(
-        {"verdict": "buy", "confidence": 1.7, "ai_score": "88", "missing_info": [],
-         "risks": []},
+        {"ai_delta": 40, "confidence": 1.7, "missing_info": [], "risks": []},
         model="m",
     )
-    assert payload["confidence"] == 1.0 and payload["ai_score"] == 88
+    assert payload["confidence"] == 1.0 and payload["ai_delta"] == 12
 
-    low = llm.normalize_payload({"verdict": "skip", "confidence": -3, "ai_score": "abc"}, model="m")
-    assert low["confidence"] == 0.0 and low["ai_score"] is None
-
-
-def test_normalize_rejects_unknown_verdict():
-    payload = llm.normalize_payload({"verdict": "maybe", "confidence": 0.5}, model="m")
-    assert payload["verdict"] == ""
-    assert payload["invalid_verdict"] == "maybe"
-    assert "不在枚举内" in payload["error"]
+    low = llm.normalize_payload({"ai_delta": -99, "confidence": -3}, model="m")
+    assert low["confidence"] == 0.0 and low["ai_delta"] == -20
 
 
-def test_normalize_synonyms_and_list_cleanup():
+def test_normalize_rejects_missing_ai_delta():
+    payload = llm.normalize_payload({"confidence": 0.5}, model="m")
+    assert payload["ai_delta"] is None
+    assert "ai_delta" in payload["error"]
+
+
+def test_normalize_list_cleanup():
     payload = llm.normalize_payload(
-        {"verdict": "放弃", "confidence": 0.8,
+        {"ai_delta": -8, "confidence": 0.8,
          "risks": ["漏液", "漏液", "", "  换过屏  "], "missing_info": "不是列表"},
         model="m",
     )
-    assert payload["verdict"] == "skip"
+    assert payload["ai_delta"] == -8
     assert payload["risks"] == ["漏液", "换过屏"]
     assert payload["missing_info"] == []
 
 
-def test_adjudicate_accepts_missing_ai_score(monkeypatch):
+def test_adjudicate_errors_without_ai_delta(monkeypatch):
     class PlainClient(_FakeClient):
         async def post(self, url, json=None, headers=None):
             return _FakeResponse({"choices": [{"message": {
-                "content": '{"verdict":"watch","confidence":0.6,"summary":"再看看"}'
+                "content": '{"confidence":0.6,"summary":"再看看"}'
             }}]})
 
     monkeypatch.setattr(httpx, "AsyncClient", PlainClient)
@@ -430,8 +429,8 @@ def test_adjudicate_accepts_missing_ai_score(monkeypatch):
         settings={"llm_enabled": "1", "llm_api_key": "sk-test",
                   "llm_base_url": "https://api.deepseek.com"},
     ))
-    assert payload["verdict"] == "watch"
-    assert payload["ai_score"] is None
+    assert payload["ai_delta"] is None
+    assert "ai_delta" in payload["error"]
 
 
 def test_adjudicate_retries_once_on_timeout(monkeypatch):
@@ -443,7 +442,7 @@ def test_adjudicate_retries_once_on_timeout(monkeypatch):
             if calls["n"] == 1:
                 raise httpx.TimeoutException("slow")
             return _FakeResponse({"choices": [{"message": {
-                "content": '{"verdict":"buy","confidence":0.9}'
+                "content": '{"ai_delta":6,"confidence":0.9}'
             }}]})
 
     monkeypatch.setattr(httpx, "AsyncClient", FlakyClient)
@@ -454,7 +453,7 @@ def test_adjudicate_retries_once_on_timeout(monkeypatch):
                   "llm_base_url": "https://api.deepseek.com"},
     ))
     assert calls["n"] == 2
-    assert payload["verdict"] == "buy"
+    assert payload["ai_delta"] == 6
 
 
 def test_extract_retail_price_from_search_results(monkeypatch):

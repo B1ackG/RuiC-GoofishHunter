@@ -143,7 +143,7 @@ def _published(hours: float) -> str:
 
 def test_freshness_curve_bonus_to_capped_penalty():
     cases = [
-        (0.5, 25), (2, 22), (5, 18), (10, 12), (20, 6), (40, 2), (60, 0),
+        (0.5, 0), (20, 0), (60, 0),
         (120, -10), (240, -25), (400, -33), (600, -38), (1000, -42),
     ]
     results = []
@@ -156,6 +156,7 @@ def test_freshness_curve_bonus_to_capped_penalty():
         assert result.breakdown["新鲜度"] == expected
         results.append(result)
 
+    assert results[0].breakdown["新鲜度"] == 0
     assert results[-1].score <= results[0].score - 30
     assert results[-1].score < 50              # 挂了 40 天，进不了推荐位
     assert "挂了 30 天以上" in results[-1].flags
@@ -195,7 +196,7 @@ def test_old_listings_keep_resolution_but_never_recommend():
     assert "封顶" in great.breakdown
 
 
-def test_fresh_bonus_does_not_push_score_above_100():
+def test_fresh_listing_gets_no_bonus():
     result = score_item(
         title="vivo X200 Pro 16+512 几乎全新",
         price=2100,
@@ -209,8 +210,22 @@ def test_fresh_bonus_does_not_push_score_above_100():
         keyword="vivo x200 pro",
         spec="16+512",
     )
-    assert result.breakdown["新鲜度"] == 25
-    assert result.score == 100
+    assert result.breakdown.get("新鲜度", 0) == 0
+    stale = score_item(
+        title="vivo X200 Pro 16+512 几乎全新",
+        price=2100,
+        market=_market(),
+        labels={"成色": "几乎全新", "拆修和功能": "无任何维修", "版本": "大陆国行"},
+        desc="全套箱说全，电池健康 98%，无拆修",
+        seller=_seller(),
+        publish_at=_published(24 * 10),
+        want_cnt=2,
+        transport_fee=0,
+        keyword="vivo x200 pro",
+        spec="16+512",
+    )
+    assert stale.breakdown["新鲜度"] < 0
+    assert stale.score < result.score
 
 
 def test_title_mismatch_penalized():
@@ -224,15 +239,17 @@ def test_title_mismatch_penalized():
     )
     assert mismatched.score < matched.score
     assert mismatched.score <= matched.score - 30
-    assert "属性未写" in " ".join(mismatched.flags)
+    assert mismatched.match_state == "miss"
+    assert "属性全未命中" in " ".join(mismatched.flags)
     assert mismatched.breakdown["匹配"] == -30
 
-    # 「没写」不等于「写错了」：价格信号保留，但整体仍封顶，进不了推荐位
+    # 一项都没命中仍评分（方便排查），但不进商品库；价格信号保留
     cheap_wrong = score_item(
         title="小米 15 Ultra 12+256", price=1800, market=_market(),
         labels={"成色": "几乎全新"}, seller=_seller(), keyword="vivo x200 pro",
     )
     assert cheap_wrong.breakdown["价格"] > 0
+    assert cheap_wrong.match_state == "miss"
     assert cheap_wrong.score <= 45
 
 
@@ -245,15 +262,17 @@ def test_attribute_penalty_separates_absent_from_wrong():
         keyword="16+512 国行 无拆修 2K",
     )
     assert four.breakdown["匹配"] == -8
+    assert four.match_state == "absent"
     assert "属性未写：2k" in four.flags
 
-    # 只给了这一个属性、还完全没写：没有任何命中，按另一台机器处理
+    # 只给了这一个属性、还完全没写：一项都没命中，不进商品库
     one = score_item(
         title="vivo X200 Pro 16+512", desc="国行，无拆修，个人自用",
         price=2400, market=_market(),
         labels={"成色": "几乎全新"}, seller=_seller(), keyword="2K",
     )
     assert one.breakdown["匹配"] == -30
+    assert one.match_state == "miss"
     assert one.score <= 45
 
     # 标签值也算命中
@@ -299,6 +318,7 @@ def test_spec_conflict_is_hard_and_kills_price_bonus():
     )
     assert result.breakdown["价格"] == 0
     assert result.breakdown["匹配"] == -30
+    assert result.match_state == "conflict"
     assert "规格冲突" in " ".join(result.flags)
     assert result.score <= 45
     assert result.verdict == "放弃"
@@ -449,3 +469,38 @@ def test_caps_are_explicit_and_explained():
     assert over.score == 100
     assert "按 100 计" in " ".join(over.reasons)
     assert over.breakdown["封顶"] < 0
+
+
+def test_partial_absent_is_not_hidden():
+    result = score_item(
+        title="vivo X200 Pro 16+512", desc="国行",
+        price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(),
+        keyword="16+512 2K 144hz",
+    )
+    assert result.match_state == "absent"
+    assert result.breakdown["匹配"] == -16
+    assert not any("全未命中" in flag or "规格冲突" in flag for flag in result.flags)
+
+
+def test_ai_delta_merges_into_score_and_hard_caps():
+    base = score_item(
+        title="vivo X200 Pro 16+512", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16+512",
+    )
+    boosted = score_item(
+        title="vivo X200 Pro 16+512", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16+512",
+        ai_delta=12,
+    )
+    assert boosted.breakdown["AI"] == 12
+    assert abs(boosted.score - min(100, base.score + 12)) <= 1
+
+    hard = score_item(
+        title="vivo X200 Pro 16+512", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16+512",
+        ai_delta=12, ai_hard=True,
+    )
+    assert hard.score <= 35
+    assert "AI 确认硬伤" in hard.flags
+    assert "AI" not in hard.breakdown or hard.breakdown.get("AI", 0) <= 0

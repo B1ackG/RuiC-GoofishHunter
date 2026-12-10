@@ -295,7 +295,7 @@ export function retailInfoOf(item: ItemRow): RetailInfo | null {
   const llm = item.llm
   const price = llm?.retail_price
   if (!llm || price === null || price === undefined || price <= 0) return null
-  // 折扣按当前标价复算：AI 结论可能已过期，但一手价仍是同一个型号的参考
+  // 折扣按当前标价复算：AI 复核可能已过期，但一手价仍是同一个型号的参考
   const discount = item.price !== null && item.price !== undefined && item.price > 0
     ? Math.round(((price - item.price) / price) * 1000) / 10
     : (llm.retail_discount_pct ?? null)
@@ -378,41 +378,3 @@ export function scanPerDay(intervalSec: number | null | undefined): string {
   return `每天约 ${count} 轮`
 }
 
-export function verdictChip(verdict: string | null | undefined): { label: string; tone: 'jade' | 'ochre' | 'red' | 'muted' } {
-  switch (verdict) {
-    case 'buy':
-      return { label: '值得买', tone: 'jade' }
-    case 'watch':
-      return { label: '再观察', tone: 'ochre' }
-    case 'skip':
-      return { label: '放弃', tone: 'red' }
-    default:
-      return { label: '未复核', tone: 'muted' }
-  }
-}
-
-/** 列表/卡片上的 AI 徽标：过期结论要看得出来，不能当好结论用。 */
-export function aiBadge(
-  verdict: string | null | undefined,
-  stale?: boolean,
-): { label: string; tone: 'jade' | 'ochre' | 'red' | 'muted'; title: string } {
-  if (!verdict) {
-    return { label: 'AI 未复核', tone: 'muted', title: '这条还没让 AI 看过' }
-  }
-  const base = verdictChip(verdict)
-  if (stale) {
-    return {
-      label: `过期·${base.label}`,
-      tone: 'muted',
-      title: '价格/描述/成色/卖家信息变过，旧结论已不可靠，建议重新复核',
-    }
-  }
-  return { label: `AI ${base.label}`, tone: base.tone, title: `AI 判定：${base.label}` }
-}
-
-export function aiBadgeClass(tone: 'jade' | 'ochre' | 'red' | 'muted'): string {
-  if (tone === 'jade') return 'border-jade/50 bg-jade/10 text-jade'
-  if (tone === 'ochre') return 'border-ochre/50 bg-ochre/10 text-ochre'
-  if (tone === 'red') return 'border-red/50 bg-red/10 text-red'
-  return 'border-line bg-paper-2 text-muted'
-}

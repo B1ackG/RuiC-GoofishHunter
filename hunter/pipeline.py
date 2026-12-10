@@ -471,6 +471,10 @@ class Pipeline:
 
         bucket = parsers.storage_bucket(spec)
         market = build_market(samples, item_spec=bucket, min_samples=min_samples)
+        existing = repo.score_get(card.item_id, watch.id)
+        ai_delta, ai_hard = llm.contribution(
+            (existing or {}).get("llm"), stale=bool((existing or {}).get("llm_stale")),
+        )
         result = score_item(
             title=item.get("title", ""),
             price=item.get("price"),
@@ -484,6 +488,8 @@ class Pipeline:
             keyword=watch.keyword,
             note=watch.note,
             spec=spec,
+            ai_delta=ai_delta,
+            ai_hard=ai_hard,
         )
         repo.score_upsert(card.item_id, watch.id, result)
         if allow_network:
@@ -626,6 +632,41 @@ class Pipeline:
         )
         return await self._web_price_fallback(payload, item, settings)
 
+    def _commit_llm(self, item_id: str, watch: Optional[Watch], entry: dict,
+                    payload: dict) -> None:
+        """写下复核结果，并把 ai_delta 并进总分。失败只记错误，不改分。"""
+        if not watch or not watch.id:
+            return
+        repo.score_set_llm(item_id, watch.id, payload)
+        if payload.get("error") or payload.get("ai_delta") is None:
+            return
+        item = entry["item"]
+        detail = entry.get("detail")
+        labels = detail.labels if detail else (item.get("labels_json") or {})
+        desc = (detail.desc if detail else "") or item.get("desc") or ""
+        spec = (detail.spec if detail else "") or item.get("spec_key") or ""
+        delta, hard = llm.contribution(payload)
+        result = score_item(
+            title=item.get("title", ""),
+            price=item.get("price"),
+            market=entry["result"].market or MarketStats(),
+            labels=labels or {},
+            desc=desc,
+            seller=entry.get("seller"),
+            publish_at=item.get("publish_at"),
+            want_cnt=item.get("want_cnt"),
+            transport_fee=item.get("transport_fee"),
+            keyword=watch.keyword,
+            note=watch.note,
+            spec=spec,
+            ai_delta=delta,
+            ai_hard=hard,
+        )
+        repo.score_upsert(item_id, watch.id, result)
+        entry["result"] = result
+        entry["score"] = self._score_dict(result)
+        entry["score"]["llm"] = payload
+
     async def _web_price_fallback(self, payload: Optional[dict], item: dict,
                                   settings: dict) -> Optional[dict]:
         """AI 没给出一手价时，用型号搜一次公开报价，再让模型提取价格。
@@ -683,15 +724,7 @@ class Pipeline:
             return payload
         payload.update(info)
         payload["retail_price_url"] = found.get("source_url") or ""
-        base = payload.get("ai_score_base")
-        if base is None:
-            base = payload.get("ai_score")
-            if base is not None:
-                payload["ai_score_base"] = base
-        if base is not None:
-            bonus = info.get("retail_bonus") or 0
-            if bonus:
-                payload["ai_score"] = int(max(0, min(100, int(base) + bonus)))
+        payload.update(llm.apply_retail_delta(payload))
         BUS.emit(
             "ok",
             f"联网查价：{model_name[:30]} → {found['retail_price']:g} 元"
@@ -716,6 +749,7 @@ class Pipeline:
             "market_max": market.maximum,
             "market_count": market.count,
             "market_basis": market.basis,
+            "match_state": result.match_state,
         }
 
     def _llm_context(self, item: dict, watch_id: int, settings: dict) -> dict:
@@ -915,28 +949,12 @@ class Pipeline:
         if not targets:
             return []
 
-        # AI 否决：只拦「有新鲜结论、明确 skip、置信度够高」的条目；
-        # 没复核过 / 结论过期 / 低置信度一律照推，避免自动模式关闭时全部静音。
-        gate = settings.get("llm_gate_alerts", "1") == "1"
-        llm_map = (
-            repo.scores_llm_map(watch.id, [entry["item"]["item_id"] for entry in targets])
-            if gate else {}
-        )
-
         quiet = in_quiet_hours(settings.get("quiet_hours") or "")
         sent: list[dict] = []
-        gated = 0
         for entry in targets:
             item, score = entry["item"], entry["score"]
             price = item.get("price")
             if item.get("sold_at"):
-                continue
-            info = llm_map.get(item["item_id"]) or {}
-            if (gate and info.get("verdict") == "skip" and not info.get("stale")
-                    and (info.get("confidence") or 0) >= llm.SKIP_GATE_MIN_CONF):
-                gated += 1
-                BUS.emit("info", f"AI 判定放弃，没推送：{item.get('title', '')[:20]}",
-                         watch=watch.name, item=item["item_id"])
                 continue
             if repo.alert_exists(item["item_id"], watch.id, price):
                 continue
@@ -953,8 +971,6 @@ class Pipeline:
                            ",".join(results) or "console", ok or not results, payload)
             sent.append(entry)
 
-        if gated:
-            BUS.emit("info", f"本轮 {gated} 条被 AI 判定放弃，已跳过推送", watch=watch.name)
         # 一次超过 3 条时再补一条汇总，避免刷屏
         if len([e for e in sent]) > 3 and settings.get("digest_enabled", "1") == "1" and not quiet:
             title, body = digest_text(sent)
@@ -993,10 +1009,9 @@ class Pipeline:
                 payload = await self._llm_call(entry, watch, settings, force_profile=False)
                 item_id = entry["item"]["item_id"]
                 if payload:
-                    repo.score_set_llm(item_id, watch.id, payload)
-                    entry["score"]["llm"] = payload
+                    self._commit_llm(item_id, watch, entry, payload)
                     if item_id in memory:
-                        memory[item_id]["score"]["llm"] = payload
+                        memory[item_id]["score"] = entry["score"]
                 return payload
 
         outcomes = await asyncio.gather(*(run(entry) for entry in candidates), return_exceptions=True)
@@ -1043,11 +1058,12 @@ class Pipeline:
 
         if payload is None:
             return {"error": "AI 没有返回结果"}
-        repo.score_set_llm(item_id, int(row["watch_id"]), payload)
-        verdict = payload.get("verdict") or payload.get("error") or "无结论"
-        BUS.emit("info", f"AI 复核：{entry['item'].get('title', '')[:24]} → {verdict}", item=item_id,
+        self._commit_llm(item_id, watch, entry, payload)
+        delta = payload.get("ai_delta")
+        note = payload.get("error") or (f"{delta:+d} 分" if delta is not None else "无加减分")
+        BUS.emit("info", f"AI 复核：{entry['item'].get('title', '')[:24]} → {note}", item=item_id,
                  items_changed=True)
-        return {"llm": payload, "watch_id": int(row["watch_id"])}
+        return {"llm": payload, "watch_id": int(row["watch_id"]), "score": entry.get("score")}
 
     async def adjudicate_followup(self, item_id: str, text: str,
                                   watch_id: Optional[int] = None) -> dict:
@@ -1093,13 +1109,16 @@ class Pipeline:
 
         if payload is None:
             payload = {"error": "AI 没有返回结果", "prompt_version": llm.PROMPT_VERSION}
-        # 只有拿到有效结论才覆盖原评分；失败时保留上一份结论，对话里仍能看到错误原因
-        if payload.get("verdict"):
+        # 只有拿到有效加减分才覆盖原评分；失败时保留上一份，对话里仍能看到错误原因
+        if payload.get("ai_delta") is not None and not payload.get("error"):
+            self._commit_llm(item_id, watch, entry, payload)
+        else:
             repo.score_set_llm(item_id, target_watch, payload)
-        ai_text = payload.get("summary") or payload.get("error") or "AI 没给出结论"
+        ai_text = payload.get("summary") or payload.get("error") or "AI 没给出说明"
         repo.followup_add(item_id, target_watch, "ai", ai_text, payload)
-        BUS.emit("info", f"AI 结合卖家回复：{entry['item'].get('title', '')[:20]} → "
-                         f"{payload.get('verdict') or payload.get('error') or '无结论'}",
+        delta = payload.get("ai_delta")
+        note = payload.get("error") or (f"{delta:+d} 分" if delta is not None else "无加减分")
+        BUS.emit("info", f"AI 结合卖家回复：{entry['item'].get('title', '')[:20]} → {note}",
                  item=item_id, items_changed=True)
         return {
             "llm": payload,
@@ -1126,7 +1145,9 @@ class Pipeline:
             row = repo.score_best_for_item(item_id)
             if row is None:
                 continue
-            if row.get("llm_verdict") and not row.get("llm_stale"):
+            llm_payload = row.get("llm") or {}
+            if (llm_payload.get("ai_delta") is not None and not row.get("llm_stale")
+                    and not llm_payload.get("error")):
                 continue
             queued.append(item_id)
             if len(queued) >= limit:
@@ -1152,14 +1173,14 @@ class Pipeline:
                 watch_id = int(row["watch_id"])
                 watch = repo.watch_get(watch_id)
                 payload = await self._llm_call(entry, watch, settings, force_profile=True)
-                if payload and payload.get("verdict"):
-                    repo.score_set_llm(item_id, watch_id, payload)
+                if payload and payload.get("ai_delta") is not None and not payload.get("error"):
+                    self._commit_llm(item_id, watch, entry, payload)
                     ok += 1
                 else:
                     fail += 1
                     if payload:
                         repo.score_set_llm(item_id, watch_id, payload)
-                    BUS.emit("warn", f"AI 复核失败 {item_id}：{(payload or {}).get('error', '无结论')}",
+                    BUS.emit("warn", f"AI 复核失败 {item_id}：{(payload or {}).get('error', '无加减分')}",
                              item=item_id)
             except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整批
                 fail += 1
@@ -1168,7 +1189,7 @@ class Pipeline:
                 self._adjudicating.discard(item_id)
             await asyncio.sleep(0.4)
         BUS.emit("ok" if not fail else "info",
-                 f"AI 批量复核完成：{ok} 条有结论" + (f"，{fail} 条失败" if fail else ""),
+                 f"AI 批量复核完成：{ok} 条已并进总分" + (f"，{fail} 条失败" if fail else ""),
                  items_changed=ok > 0)
 
     # ------------------------------------------------------------------ 私信（写操作）
@@ -1513,10 +1534,9 @@ class Pipeline:
             return {"skipped": True, "reason": "daily_limit", "used": used, "limit": daily_limit}
 
         min_score = self._positive_int(settings.get("chat_auto_send_min_score"), 85)
-        require_buy = settings.get("chat_auto_send_require_buy", "1") == "1"
         # 每轮只发 1 条：真正的发送间隔由调度器的 chat_auto_send_interval_sec 保证，
         # 不在 Pipeline 里 sleep 几分钟，避免阻塞其它任务。
-        candidates = repo.auto_send_candidates(min_score, require_buy, 1)
+        candidates = repo.auto_send_candidates(min_score, 1)
         if not candidates:
             return {"sent": 0, "candidates": 0}
 

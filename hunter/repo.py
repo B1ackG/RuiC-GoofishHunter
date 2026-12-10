@@ -257,7 +257,7 @@ def watch_update(watch_id: int, fields: dict[str, Any]) -> None:
         if stale_llm:
             conn.execute(
                 "UPDATE scores SET llm_stale = 1 "
-                "WHERE watch_id = ? AND llm_verdict IS NOT NULL AND COALESCE(llm_stale, 0) = 0",
+                "WHERE watch_id = ? AND llm_json IS NOT NULL AND COALESCE(llm_stale, 0) = 0",
                 (watch_id,),
             )
 
@@ -505,7 +505,7 @@ def item_get(item_id: str) -> Optional[dict]:
     return _decode_item(row) if row else None
 
 
-# ------------------------------------------------------------------ AI 结论失效判断
+# ------------------------------------------------------------------ AI 复核失效判断
 # 只比「语义字段」：价格/标题/描述/标签/卖家信用。
 # 热度（want/browse/collect）每轮都变，绝不参与，否则每轮全量作废。
 _SEMANTIC_LABELS = ("成色", "拆修和功能", "版本", "存储容量")
@@ -545,7 +545,7 @@ def _mark_stale(conn: Any, item_id: str, *, watch_id: Optional[int] = None) -> N
     """只标已有结论的行；没跑过/只有报错的行不需要「过期」。"""
     sql = (
         "UPDATE scores SET llm_stale = 1 "
-        "WHERE item_id = ? AND llm_verdict IS NOT NULL AND COALESCE(llm_stale, 0) = 0"
+        "WHERE item_id = ? AND llm_json IS NOT NULL AND COALESCE(llm_stale, 0) = 0"
     )
     params: list[Any] = [item_id]
     if watch_id is not None:
@@ -842,20 +842,16 @@ def _items_filters(
     if feedback:
         where.append("i.feedback = ?")
         params.append(feedback)
-    if ai in {"buy", "watch", "skip"}:
-        where.append("s.llm_verdict = ? AND COALESCE(s.llm_stale, 0) = 0")
-        params.append(ai)
-    elif ai == "none":
-        where.append("s.llm_verdict IS NULL")
+    if ai == "none":
+        where.append("(s.llm_json IS NULL OR json_extract(s.llm_json, '$.ai_delta') IS NULL)")
     elif ai == "stale":
-        where.append("s.llm_verdict IS NOT NULL AND COALESCE(s.llm_stale, 0) = 1")
-    elif ai == "conflict":
+        where.append("s.llm_json IS NOT NULL AND COALESCE(s.llm_stale, 0) = 1")
+    elif ai == "done":
         where.append(
-            "((COALESCE(s.llm_stale, 0) = 0 AND s.llm_verdict = 'skip' "
-            "AND COALESCE(s.score, 0) >= 65) OR "
-            "(COALESCE(s.llm_stale, 0) = 0 AND s.llm_verdict = 'buy' "
-            "AND COALESCE(s.score, 0) < 50))"
+            "json_extract(s.llm_json, '$.ai_delta') IS NOT NULL AND COALESCE(s.llm_stale, 0) = 0"
         )
+    # 规格写错 / 关注属性一项都没命中：不进商品库（漏写只扣分，仍显示）
+    where.append("(s.match_state IS NULL OR s.match_state NOT IN ('conflict', 'miss'))")
     if not include_gone:
         where.append("i.sold_at IS NULL")
     return " AND ".join(where), params
@@ -880,16 +876,7 @@ def items_list(
 
     order_sql = {
         "score": "COALESCE(s.score, 0) DESC, i.first_seen_at DESC",
-        # AI 优先：buy > watch > 未复核/过期 > skip；同档内先看 AI 综合分，再看规则分
-        "ai": """CASE
-                  WHEN COALESCE(s.llm_stale, 0) = 0 AND s.llm_verdict = 'buy' THEN 0
-                  WHEN COALESCE(s.llm_stale, 0) = 0 AND s.llm_verdict = 'watch' THEN 1
-                  WHEN s.llm_verdict IS NULL OR COALESCE(s.llm_stale, 0) = 1 THEN 2
-                  WHEN s.llm_verdict = 'skip' THEN 3
-                  ELSE 2 END ASC,
-                COALESCE(s.llm_ai_score, s.score, 0) DESC,
-                COALESCE(s.score, 0) DESC,
-                i.first_seen_at DESC""",
+        "ai": "COALESCE(s.score, 0) DESC, i.first_seen_at DESC",
         "new": "i.first_seen_at DESC",
         # 卖家发布时间优先：没有发布时间的退回「第一次被发现」的时间，不至于沉底
         "publish": "COALESCE(NULLIF(i.publish_at, ''), i.first_seen_at) DESC, i.first_seen_at DESC",
@@ -901,7 +888,7 @@ def items_list(
         SELECT i.*, s.score, s.verdict, s.discount_pct, s.market_median, s.market_count,
                s.market_p25, s.market_p75, s.market_min, s.market_max, s.market_basis,
                s.spec_key AS score_spec, s.flags_json, s.reasons_json, s.breakdown_json,
-               s.llm_json, s.llm_verdict, s.llm_confidence, s.llm_ai_score, s.llm_stale,
+               s.match_state, s.llm_json, s.llm_verdict, s.llm_confidence, s.llm_ai_score, s.llm_stale,
                s.llm_at, s.llm_error, s.scored_at, s.watch_id AS score_watch,
                se.credit_text AS seller_credit, se.reg_days AS seller_reg_days,
                se.reply_ratio AS seller_reply_ratio, se.item_count AS seller_item_count
@@ -955,7 +942,7 @@ def items_count(
 
 
 def scores_llm_map(watch_id: int, item_ids: Iterable[str]) -> dict[str, dict]:
-    """一次取回一批商品的 AI 结论，供告警门控/列表展示，避免 N 次查询。"""
+    """一次取回一批商品的 AI 复核派生列，避免 N 次查询。"""
     ids = [str(item_id) for item_id in item_ids if item_id]
     if not ids:
         return {}
@@ -994,19 +981,6 @@ def _decode_item(row: Any) -> dict:
             data["llm"] = None
     if "llm_stale" in data:
         data["llm_stale"] = bool(data["llm_stale"])
-    # 规则分与 AI 结论互相打架时，前后端都要能一眼看到
-    if "llm_verdict" in data:
-        verdict = data.get("llm_verdict")
-        score = data.get("score")
-        conflict = False
-        reason = ""
-        if verdict and not data.get("llm_stale") and score is not None:
-            if verdict == "skip" and score >= 65:
-                conflict, reason = True, f"规则分 {score} 看好，AI 判定放弃"
-            elif verdict == "buy" and score < 50:
-                conflict, reason = True, f"规则分只有 {score}，AI 判定值得买"
-        data["ai_conflict"] = conflict
-        data["ai_conflict_reason"] = reason
     return data
 
 
@@ -1308,19 +1282,20 @@ def score_upsert(item_id: str, watch_id: int, result: ScoreResult) -> None:
         conn.execute(
             """INSERT INTO scores(item_id, watch_id, score, verdict, market_median, market_p25,
                 market_p75, market_min, market_max, market_basis, market_count, discount_pct,
-                spec_key, breakdown_json, flags_json, reasons_json, scored_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                spec_key, match_state, breakdown_json, flags_json, reasons_json, scored_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(item_id, watch_id) DO UPDATE SET
                  score = excluded.score, verdict = excluded.verdict,
                  market_median = excluded.market_median, market_p25 = excluded.market_p25,
                  market_p75 = excluded.market_p75, market_min = excluded.market_min,
                  market_max = excluded.market_max, market_basis = excluded.market_basis,
                  market_count = excluded.market_count, discount_pct = excluded.discount_pct,
-                 spec_key = excluded.spec_key, breakdown_json = excluded.breakdown_json,
+                 spec_key = excluded.spec_key, match_state = excluded.match_state,
+                 breakdown_json = excluded.breakdown_json,
                  flags_json = excluded.flags_json, reasons_json = excluded.reasons_json,
-                 -- 市场基准明显漂移时旧 AI 结论不再成立；小幅波动不折腾
+                 -- 市场基准明显漂移时旧 AI 复核不再成立；小幅波动不折腾
                  llm_stale = CASE
-                   WHEN llm_verdict IS NOT NULL
+                   WHEN llm_json IS NOT NULL
                     AND market_median IS NOT NULL AND excluded.market_median IS NOT NULL
                     AND abs(excluded.market_median - market_median)
                         > max(50, market_median * 0.02)
@@ -1329,7 +1304,7 @@ def score_upsert(item_id: str, watch_id: int, result: ScoreResult) -> None:
             (
                 item_id, watch_id, result.score, result.verdict, market.median, market.p25,
                 market.p75, market.minimum, market.maximum, market.basis, market.count,
-                result.discount_pct, result.spec_key,
+                result.discount_pct, result.spec_key, result.match_state or "ok",
                 json.dumps(result.breakdown, ensure_ascii=False),
                 json.dumps(result.flags, ensure_ascii=False),
                 json.dumps(result.reasons, ensure_ascii=False), now_iso(),
@@ -1338,29 +1313,28 @@ def score_upsert(item_id: str, watch_id: int, result: ScoreResult) -> None:
 
 
 def score_set_llm(item_id: str, watch_id: int, payload: dict, *, input_hash: str = "") -> None:
-    """写 AI 结论。
+    """写 AI 复核。
 
-    成功（有合法 verdict）→ 覆盖派生列并清除过期标记；
-    失败（error/无 verdict）→ 只记错误与时间，保留上一份结论，避免一次失败把好结论清掉。
+    成功（有 ai_delta、没 error）→ 覆盖派生列并清除过期标记；
+    失败 → 只记错误与时间，保留上一份加减分，避免一次失败把好结果清掉。
     """
-    verdict = payload.get("verdict") or None
+    ok = payload.get("ai_delta") is not None and not payload.get("error")
     confidence = payload.get("confidence")
-    ai_score = payload.get("ai_score")
+    ai_delta = payload.get("ai_delta") if ok else None
     with db() as conn:
         conn.execute(
             """UPDATE scores SET
                  llm_json = ?, llm_at = ?, llm_error = ?,
-                 llm_verdict    = COALESCE(?, llm_verdict),
                  llm_confidence = COALESCE(?, llm_confidence),
                  llm_ai_score   = COALESCE(?, llm_ai_score),
-                 llm_stale      = CASE WHEN ? IS NOT NULL THEN 0 ELSE llm_stale END,
+                 llm_stale      = CASE WHEN ? THEN 0 ELSE llm_stale END,
                  llm_input_hash = CASE WHEN ? <> '' THEN ? ELSE llm_input_hash END
                WHERE item_id = ? AND watch_id = ?""",
             (
                 json.dumps(payload, ensure_ascii=False), now_iso(),
                 payload.get("error") or "",
-                verdict, confidence, ai_score,
-                verdict, input_hash, input_hash,
+                confidence, ai_delta, 1 if ok else 0,
+                input_hash, input_hash,
                 item_id, watch_id,
             ),
         )
@@ -1393,14 +1367,14 @@ def score_best_for_item(item_id: str) -> Optional[dict]:
 
 
 def scores_pending_llm(watch_id: int, min_score: int = 60, limit: int = 8) -> list[dict]:
-    """本关注下已过线、但没有成功结论或结论已过期的分数；过期的优先补。
+    """本关注下已过线、但没有成功加减分或复核已过期的分数；过期的优先补。
 
-    已售/下架的商品不再浪费 AI 复核。
+    已售/下架、以及规格写错/全未命中的商品不再浪费 AI 复核。
     """
     sql = """
         SELECT sc.item_id, sc.watch_id, sc.score, sc.verdict, sc.market_median, sc.market_p25,
                sc.market_p75, sc.market_min, sc.market_max, sc.market_basis, sc.market_count,
-               sc.discount_pct, sc.spec_key, sc.breakdown_json, sc.flags_json,
+               sc.discount_pct, sc.spec_key, sc.match_state, sc.breakdown_json, sc.flags_json,
                sc.reasons_json, sc.llm_json, sc.llm_verdict, sc.llm_stale,
                sc.llm_error, sc.llm_at
         FROM scores sc
@@ -1408,7 +1382,8 @@ def scores_pending_llm(watch_id: int, min_score: int = 60, limit: int = 8) -> li
         WHERE sc.watch_id = ?
           AND i.sold_at IS NULL
           AND sc.score >= ?
-          AND (sc.llm_verdict IS NULL OR sc.llm_stale = 1)
+          AND COALESCE(sc.match_state, 'ok') NOT IN ('conflict', 'miss')
+          AND (json_extract(sc.llm_json, '$.ai_delta') IS NULL OR sc.llm_stale = 1)
         ORDER BY sc.llm_stale DESC, sc.score DESC
         LIMIT ?
     """
@@ -1426,7 +1401,7 @@ def _crossed(old: Any, new: Any, threshold: float) -> bool:
 
 
 def _seller_material_change(old: Any, seller: SellerInfo) -> bool:
-    """卖家画像变化到会影响判断时，才作废该卖家所有商品的 AI 结论。"""
+    """卖家画像变化到会影响判断时，才作废该卖家所有商品的 AI 复核。"""
     if (old["credit_level"], old["credit_text"] or "", bool(old["zhima"]), bool(old["real_name"]),
             old["city"] or "") != (
             seller.credit_level, seller.credit_text or "", bool(seller.zhima),
@@ -1493,7 +1468,7 @@ def seller_upsert(seller: SellerInfo) -> None:
         if material:
             conn.execute(
                 "UPDATE scores SET llm_stale = 1 "
-                "WHERE llm_verdict IS NOT NULL AND COALESCE(llm_stale, 0) = 0 "
+                "WHERE llm_json IS NOT NULL AND COALESCE(llm_stale, 0) = 0 "
                 "AND item_id IN (SELECT item_id FROM items WHERE seller_id = ?)",
                 (seller.seller_id,),
             )
@@ -1797,13 +1772,12 @@ def chat_unseen_count() -> int:
     return int(row["n"]) if row else 0
 
 
-def auto_send_candidates(min_score: int, require_buy: bool, limit: int) -> list[dict]:
+def auto_send_candidates(min_score: int, limit: int) -> list[dict]:
     """挑自动发送候选：高分、在售、有数字卖家 ID、从没发过消息。"""
-    buy_clause = "AND s.llm_verdict = 'buy'" if require_buy else ""
     with db() as conn:
         rows = conn.execute(
-            f"""SELECT i.item_id, i.title, i.price, i.seller_id, i.seller_nick, i.desc,
-                       i.labels_json, s.score, s.llm_verdict, s.llm_json
+            """SELECT i.item_id, i.title, i.price, i.seller_id, i.seller_nick, i.desc,
+                       i.labels_json, s.score, s.llm_json
                 FROM items i
                 JOIN scores s ON s.rowid = (
                     SELECT s2.rowid FROM scores s2 WHERE s2.item_id = i.item_id
@@ -1812,7 +1786,7 @@ def auto_send_candidates(min_score: int, require_buy: bool, limit: int) -> list[
                 WHERE i.sold_at IS NULL
                   AND i.seller_id GLOB '[0-9]*'
                   AND s.score >= ?
-                  {buy_clause}
+                  AND COALESCE(s.match_state, 'ok') NOT IN ('conflict', 'miss')
                   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.item_id = i.item_id)
                 ORDER BY s.score DESC, i.last_seen_at DESC
                 LIMIT ?""",

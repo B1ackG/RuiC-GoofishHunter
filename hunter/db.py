@@ -118,13 +118,14 @@ CREATE TABLE IF NOT EXISTS scores (
     breakdown_json TEXT DEFAULT '{}',
     flags_json     TEXT DEFAULT '[]',
     reasons_json   TEXT DEFAULT '[]',
+    match_state    TEXT DEFAULT 'ok',       -- ok | absent | conflict | miss
     llm_json       TEXT,
-    -- AI 结论的派生列：排序/筛选/告警门控都读这里，不去解析 JSON
+    -- AI 复核派生列：llm_ai_score 存并进总分的加减分
     llm_error      TEXT DEFAULT '',
-    llm_verdict    TEXT,                    -- buy | watch | skip；无结论为 NULL
+    llm_verdict    TEXT,                    -- 旧结论残留，不再参与排序
     llm_confidence REAL,
-    llm_ai_score   INTEGER,                 -- 0-100，用于细分排序，可空
-    llm_stale      INTEGER NOT NULL DEFAULT 0,  -- 1 = 输入已变，结论过期
+    llm_ai_score   INTEGER,                 -- ai_delta，可空
+    llm_stale      INTEGER NOT NULL DEFAULT 0,  -- 1 = 输入已变，复核过期
     llm_at         TEXT,
     llm_input_hash TEXT DEFAULT '',         -- 仅审计，不参与失效判断
     scored_at      TEXT NOT NULL,
@@ -299,7 +300,6 @@ DEFAULT_SETTINGS = {
     "llm_model": "deepseek-flash",
     "llm_api_key": "",
     "llm_top_n": "8",               # 每轮最多让 LLM 复核前 N 个
-    "llm_gate_alerts": "1",         # AI 判 skip（置信度≥0.6）时不推送，只拦这一类
     "llm_competitor_n": "6",        # prompt 里带几条同规格竞品（1-8）
     "llm_vision_enabled": "1",      # 是否把商品实拍图一起发给多模态模型
     "llm_max_images": "3",          # 每次最多带几张图（0-5）
@@ -328,8 +328,7 @@ DEFAULT_SETTINGS = {
     "chat_monitor_lookback_hours": "72",     # 只关心里这段时间内的会话
     "chat_auto_reply_enabled": "1", # AI 回复建议自动生成（只读草稿，默认开）
     "chat_auto_send_enabled": "0",  # 【写】自动给高分商品发开场白（默认关）
-    "chat_auto_send_min_score": "85",      # 触发自动发送的最低规则分
-    "chat_auto_send_require_buy": "1",     # 是否要求 AI 结论为 buy
+    "chat_auto_send_min_score": "85",      # 触发自动发送的最低合成分
     "chat_auto_send_daily_limit": "10",    # 每天最多自动发几条
     "chat_auto_send_interval_sec": "300",  # 两条自动发送之间的最小间隔
     "chat_auto_reply_send_enabled": "0",   # 【写】采纳建议后是否允许程序代发（默认关）
@@ -470,6 +469,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "llm_stale": "INTEGER NOT NULL DEFAULT 0",
             "llm_at": "TEXT",
             "llm_input_hash": "TEXT DEFAULT ''",
+            "match_state": "TEXT DEFAULT 'ok'",
         },
     )
     conn.execute(
@@ -516,7 +516,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute(
             """UPDATE scores
                   SET llm_stale = 1
-                WHERE llm_json IS NOT NULL AND json_valid(llm_json) AND llm_verdict IS NOT NULL
+                WHERE llm_json IS NOT NULL AND json_valid(llm_json)
                   AND COALESCE(json_extract(llm_json, '$.prompt_version'), '') <> ?""",
             (PROMPT_VERSION,),
         )

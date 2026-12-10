@@ -15,8 +15,6 @@ import {
 } from '../api'
 import { useAsyncData, errorMessage } from '../lib/useAsync'
 import {
-  aiBadge,
-  aiBadgeClass,
   dealRef,
   fmtMoney,
   fmtNumber,
@@ -48,9 +46,8 @@ const initialWatch = Number(route.query.watch)
 const filters = reactive({
   watch: Number.isFinite(initialWatch) && initialWatch > 0 ? String(initialWatch) : '',
   minScore: '0',
-  order: 'ai',
+  order: 'score',
   feedback: '',
-  ai: '',
   search: '',
   includeGone: false,
 })
@@ -91,22 +88,11 @@ const minScoreOptions = [
 ]
 
 const orderOptions = [
-  { value: 'ai', label: 'AI 优先' },
   { value: 'score', label: '分数优先' },
   { value: 'discount', label: '折扣优先' },
   { value: 'publish', label: '发布时间优先' },
   { value: 'new', label: '最新发现' },
   { value: 'price', label: '价格从低到高' },
-]
-
-const aiOptions = [
-  { value: '', label: 'AI 结论：全部' },
-  { value: 'buy', label: 'AI：值得买' },
-  { value: 'watch', label: 'AI：再观察' },
-  { value: 'skip', label: 'AI：放弃' },
-  { value: 'none', label: 'AI：未复核' },
-  { value: 'stale', label: 'AI：结论过期' },
-  { value: 'conflict', label: 'AI：与规则冲突' },
 ]
 
 const feedbackOptions: Array<{ value: string; label: string }> = [
@@ -127,7 +113,6 @@ const hasFilters = computed(
     filters.minScore !== '0' ||
     filters.search !== '' ||
     filters.feedback !== '' ||
-    filters.ai !== '' ||
     filters.includeGone,
 )
 
@@ -152,7 +137,6 @@ async function load(reset = true): Promise<void> {
       order: filters.order as ItemsQuery['order'],
       feedback: filters.feedback,
       include_gone: filters.includeGone,
-      ai: filters.ai as ItemsQuery['ai'],
     })
     if (request !== latest) return
     total.value = result.total
@@ -176,7 +160,7 @@ async function load(reset = true): Promise<void> {
 }
 
 watch(
-  () => [filters.watch, filters.minScore, filters.order, filters.feedback, filters.ai, filters.search, filters.includeGone] as const,
+  () => [filters.watch, filters.minScore, filters.order, filters.feedback, filters.search, filters.includeGone] as const,
   () => void load(true),
   { immediate: true },
 )
@@ -201,9 +185,8 @@ function resetFilters(): void {
   searchInput.value = ''
   filters.watch = ''
   filters.minScore = '0'
-  filters.order = 'ai'
+  filters.order = 'score'
   filters.feedback = ''
-  filters.ai = ''
   filters.search = ''
   filters.includeGone = false
 }
@@ -336,10 +319,6 @@ function feedbackClass(value: FeedbackValue): string {
   return ''
 }
 
-function rowAi(row: ItemRow): ReturnType<typeof aiBadge> {
-  return aiBadge(row.llm_verdict, row.llm_stale)
-}
-
 function onKeydown(event: KeyboardEvent): void {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
@@ -374,7 +353,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div>
-    <PageHeader title="商品库" subtitle="所有扫到的商品都在这里；点一行看评分构成、AI 判断和卖家底细。">
+    <PageHeader title="商品库" subtitle="所有扫到的商品都在这里；点一行看评分构成、AI 复核和卖家底细。">
       <template #actions>
         <button type="button" class="btn btn-ghost" :disabled="reviewing" @click="reviewPage">
           <Icon name="send" :size="13" /> {{ reviewing ? '复核进行中' : 'AI 复核本页' }}
@@ -401,9 +380,6 @@ onBeforeUnmount(() => {
         </div>
         <div class="w-[128px]">
           <SelectField v-model="filters.order" :options="orderOptions" small aria-label="排序" />
-        </div>
-        <div class="w-[150px]">
-          <SelectField v-model="filters.ai" :options="aiOptions" small aria-label="AI 结论筛选" />
         </div>
 
         <button
@@ -624,22 +600,6 @@ onBeforeUnmount(() => {
 
                 <td class="px-1 py-3 text-center align-middle">
                   <ScoreMark :score="row.score" :verdict="row.verdict" size="sm" stack />
-                  <div v-if="row.llm_verdict || row.llm_stale" class="mt-1 flex flex-wrap items-center justify-center gap-1">
-                    <span
-                      class="rounded-full border px-1.5 py-[1px] text-[9px] leading-none"
-                      :class="aiBadgeClass(rowAi(row).tone)"
-                      :title="rowAi(row).title"
-                    >
-                      {{ rowAi(row).label }}
-                    </span>
-                    <span
-                      v-if="row.ai_conflict"
-                      class="rounded-full border border-red/50 px-1.5 py-[1px] text-[9px] leading-none text-red"
-                      :title="row.ai_conflict_reason"
-                    >
-                      与规则冲突
-                    </span>
-                  </div>
                 </td>
 
                 <td class="px-3 py-3 align-middle">

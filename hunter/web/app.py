@@ -595,8 +595,7 @@ async def chat_auto_send_preview(limit: int = Query(default=5, ge=1, le=20)):
     """预览会向哪些商品发开场白，并生成话术；绝不发送。"""
     settings = repo.settings_all()
     min_score = PIPELINE._positive_int(settings.get("chat_auto_send_min_score"), 85)
-    require_buy = settings.get("chat_auto_send_require_buy", "1") == "1"
-    candidates = repo.auto_send_candidates(min_score, require_buy, limit)
+    candidates = repo.auto_send_candidates(min_score, limit)
     out = []
     for row in candidates:
         text = await generate_greeting(item=row, score=row, settings=settings)

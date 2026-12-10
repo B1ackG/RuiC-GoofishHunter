@@ -162,27 +162,25 @@ def test_restart_endpoint_schedules_without_exiting(fresh_db, monkeypatch):
     assert scheduled == [True]
 
 
-def test_items_order_ai_and_ai_filter(fresh_db):
+def test_items_order_score_and_ai_reviewed_filter(fresh_db):
     watch = _watch()
-    plan = (("buy", "buy", 70, 60), ("watch", "watch", 80, 70), ("plain", None, None, 90))
-    for item_id, verdict, ai_score, score in plan:
+    for item_id, score, delta in (("high", 90, None), ("mid", 70, 4), ("low", 60, None)):
         _seed(item_id)
         repo.score_upsert(item_id, watch.id, ScoreResult(score=score, verdict="值得看"))
-        if verdict:
-            repo.score_set_llm(item_id, watch.id, {"verdict": verdict, "confidence": 0.8,
-                                                   "ai_score": ai_score})
-    rows = client.get("/api/items", params={"watch_id": watch.id, "order": "ai"}).json()["items"]
-    assert [row["item_id"] for row in rows] == ["buy", "watch", "plain"]
+        if delta is not None:
+            repo.score_set_llm(item_id, watch.id, {"ai_delta": delta, "confidence": 0.8})
+    rows = client.get("/api/items", params={"watch_id": watch.id, "order": "score"}).json()["items"]
+    assert [row["item_id"] for row in rows] == ["high", "mid", "low"]
 
-    buy = client.get("/api/items", params={"watch_id": watch.id, "ai": "buy"}).json()
-    assert buy["total"] == 1 and buy["items"][0]["item_id"] == "buy"
+    done = client.get("/api/items", params={"watch_id": watch.id, "ai": "done"}).json()
+    assert done["total"] == 1 and done["items"][0]["item_id"] == "mid"
 
     none = client.get("/api/items", params={"watch_id": watch.id, "ai": "none"}).json()
-    assert none["total"] == 1 and none["items"][0]["item_id"] == "plain"
+    assert {row["item_id"] for row in none["items"]} == {"high", "low"}
 
-    repo.llm_mark_stale("watch")
+    repo.llm_mark_stale("mid")
     stale = client.get("/api/items", params={"watch_id": watch.id, "ai": "stale"}).json()
-    assert stale["total"] == 1 and stale["items"][0]["item_id"] == "watch"
+    assert stale["total"] == 1 and stale["items"][0]["item_id"] == "mid"
 
 
 def test_item_detail_exposes_market_track_and_competitors(fresh_db):
@@ -217,7 +215,7 @@ def test_items_list_exposes_retail_price(fresh_db):
     _seed("1001", 2200)
     repo.score_upsert("1001", watch.id, ScoreResult(score=82, verdict="强烈推荐"))
     repo.score_set_llm("1001", watch.id, {
-        "verdict": "buy", "confidence": 0.8, "ai_score": 82,
+        "ai_delta": 6, "confidence": 0.8,
         "product_model": "vivo X200 Pro 16+512",
         "retail_price": 5299, "retail_price_basis": "官方首发价",
         "retail_discount_pct": 58.5, "retail_bonus": 2, "retail_used": True,
@@ -232,7 +230,7 @@ def test_item_detail_exposes_retail_price_fields(fresh_db):
     _seed("1001", 2200)
     repo.score_upsert("1001", watch.id, ScoreResult(score=82, verdict="强烈推荐"))
     repo.score_set_llm("1001", watch.id, {
-        "verdict": "buy", "confidence": 0.8, "ai_score": 82, "ai_score_base": 80,
+        "ai_delta": 6, "confidence": 0.8, "ai_delta_base": 4,
         "product_model": "vivo X200 Pro 16+512", "product_year": 2024,
         "retail_price": 5299, "retail_price_basis": "官方首发价",
         "retail_discount_pct": 58.5, "retail_bonus": 2, "retail_used": True,
@@ -243,7 +241,7 @@ def test_item_detail_exposes_retail_price_fields(fresh_db):
     assert llm_row["retail_price"] == 5299
     assert llm_row["retail_discount_pct"] == 58.5
     assert llm_row["retail_bonus"] == 2
-    assert body["selected_score"]["llm_ai_score"] == 82
+    assert body["selected_score"]["llm_ai_score"] == 6
 
 
 def test_review_endpoint_requires_ai_key(fresh_db):

@@ -109,7 +109,7 @@ def test_price_parser_does_not_take_year_or_spec():
 
 def test_apply_external_price_marks_web_source():
     info = retail.apply_external_price(
-        {"verdict": "watch", "ai_score": 70,
+        {"ai_delta": 4,
          "product_model": "狼途 GK65", "product_model_confidence": 0.85},
         99.9, "京东自营 ¥99.9", 0.8, 55,
     )

@@ -1,8 +1,7 @@
 """可解释的捡漏打分。
 
-核心立场：先算「值不值得看」，再决定要不要花 AI 的钱。
-分数 = 价格偏离 + 成色 + 卖家可信度 + 新鲜度 - 风险扣分，每一项都能在界面上拆开看。
-不做「每个商品一次大模型判定」：先把规则分算清楚，AI 只在头部候选上补充判断。
+核心立场：价格 / 成色 / 卖家才是好不好的关键；规则分先回答「值不值得看」，
+AI 只评价这三项（加实拍）并写成一条加减分并进总分。新鲜度只扣不加。
 """
 from __future__ import annotations
 
@@ -83,11 +82,16 @@ EXTRA_BATTERY_BAD = -6
 EXTRA_BATTERY_BAD_AT = 85
 EXTRA_NON_MAINLAND = -4
 
-# 属性匹配：少数没写轻扣，写了别的值 / 多数对不上按另一台机器处理
+# 属性匹配：少数没写轻扣；写了别的值 / 一项都没命中不进商品库
 MATCH_ABSENT_EACH = -8
 MATCH_ABSENT_CAP = -16
 MATCH_WRONG = -30
 MATCH_NOTE_BANNED = -25
+MATCH_HIDE_STATES = frozenset({"conflict", "miss"})
+
+# AI 复核：只评价格/成色/卖家/实拍，写成一条加减分并进总分
+AI_DELTA_MIN = -20
+AI_DELTA_MAX = 12
 
 # 非整机（配件、空盒、驱动板…）直接重罚
 ACCESSORY_PENALTY = -45
@@ -107,7 +111,7 @@ VERDICT_HOLD_AT = 50
 
 # 拆分展示顺序：前端按这个顺序画条形图
 BREAKDOWN_ORDER = (
-    "价格", "成色", "卖家", "新鲜度", "竞争", "加分项", "风险", "匹配", "非整机", "封顶",
+    "价格", "成色", "卖家", "新鲜度", "竞争", "加分项", "风险", "匹配", "非整机", "AI", "封顶",
 )
 
 
@@ -284,18 +288,32 @@ class AttributeMatch:
 
     @property
     def wrong(self) -> bool:
-        """不是这台机器：写了别的值，或者多数属性都对不上。
+        """不是这台机器：写了别的值，或关注属性一项都没命中。
 
-        「少数没写」只扣几分，「多数对不上」按另一台机器处理——
-        否则一个只蹭到「vivo」的平板，靠便宜也能冲进推荐位。
+        「漏写」只扣分仍显示；「写错 / 全未命中」不进商品库，防止货不对板。
+        属性为空的关注不判定。
         """
-        if self.conflict:
-            return True
+        return self.hide
+
+    @property
+    def hide(self) -> bool:
+        """商品库不显示：规格冲突，或填了属性却一项都没命中。"""
         if not self.states:
             return False
+        return bool(self.conflict) or not self.hit
+
+    @property
+    def state(self) -> str:
+        """ok / absent / conflict / miss；没填属性视为 ok。"""
+        if not self.states:
+            return "ok"
+        if self.conflict:
+            return "conflict"
         if not self.hit:
-            return True
-        return len(self.missing) >= 2 and len(self.missing) * 2 > len(self.tokens)
+            return "miss"
+        if self.absent:
+            return "absent"
+        return "ok"
 
 
 def match_attributes(title: str, attributes: str, desc: str = "",
@@ -437,20 +455,14 @@ def seller_trust(seller: Optional[SellerInfo], item_count_hint: Optional[int] = 
     return max(0.0, min(1.0, score)), notes
 
 
-# 闲鱼二手手机行情：默认按「最新发布」排序，曝光红利几乎都集中在前 24 小时；
-# 3 天后首轮买家已经扫过，7 天没出手说明价格没优势，30 天以上基本是挑剩的老库存。
-# 新鲜度最多扣 45：再往下扣会把老货全压到 0 分、彼此失去区分度；
-# 「30 天以上不推荐」交给年龄封顶表达（见 _finalize），而不是靠无限扣分。
-FRESHNESS_MAX_BONUS = 25
+# 闲鱼二手手机行情：3 天后首轮买家已经扫过，7 天没出手说明价格没优势，
+# 30 天以上基本是挑剩的老库存。新鲜度只扣不加——新上架不一定是好东西，
+# 加分会盖过价格/成色/卖家。最多扣 45：再往下扣会把老货全压到 0 分、
+# 彼此失去区分度；「30 天以上不推荐」交给年龄封顶表达（见 _finalize）。
+FRESHNESS_MAX_BONUS = 0
 FRESHNESS_MAX_PENALTY = -45
 FRESHNESS_CURVE: list[tuple[float, int]] = [
-    (1, FRESHNESS_MAX_BONUS),  # 1 小时内：抢先议价窗口
-    (3, 22),                   # 3 小时内：曝光红利最足
-    (6, 18),                   # 6 小时内：还在最新排序前排
-    (12, 12),                  # 12 小时内：首轮曝光还没走完
-    (24, 6),                   # 1 天内：热度开始回落
-    (48, 2),                   # 2 天内：仍有少量议价空间
-    (72, 0),                   # 3 天内：新鲜度归零，中性
+    (72, 0),                   # 3 天内：中性，不加分
     (168, -10),                # 3–7 天：首轮买家已经扫过
     (336, -25),                # 7–14 天：热度窗口过去
     (504, -33),                # 14–21 天：两周没出手，多半是价格没优势
@@ -465,7 +477,7 @@ CAP_STALE = 45
 
 
 def _freshness_points(publish_at: Optional[str]) -> tuple[int, Optional[float]]:
-    """发布越久扣得越狠：前 1 小时 +25，超过 90 天扣满 -45。"""
+    """发布越久扣得越狠：3 天内中性，超过 90 天扣满 -45。不加分。"""
     if not publish_at:
         return 0, None
     try:
@@ -514,6 +526,20 @@ def _finalize(raw: float, *, grade: float, match: AttributeMatch, hard: bool,
     return final, notes
 
 
+def clamp_ai_delta(value: Optional[float], hard: bool = False) -> int:
+    """AI 加减分裁到 [-20, +12]；硬伤时只保留 0 或负数，封顶交给 _finalize。"""
+    if value is None:
+        return 0
+    try:
+        delta = int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0
+    delta = max(AI_DELTA_MIN, min(AI_DELTA_MAX, delta))
+    if hard:
+        return min(0, delta)
+    return delta
+
+
 def score_item(
     *,
     title: str,
@@ -528,6 +554,8 @@ def score_item(
     keyword: str = "",
     note: str = "",
     spec: str = "",
+    ai_delta: int = 0,
+    ai_hard: bool = False,
 ) -> ScoreResult:
     labels = labels or {}
     reasons: list[str] = []
@@ -581,13 +609,7 @@ def score_item(
     breakdown["新鲜度"] = fresh_points
     if age_hours is not None:
         days = max(1, int(age_hours // 24))
-        if age_hours <= 1:
-            reasons.append("刚发布不到 1 小时，抢先议价窗口还在")
-        elif age_hours <= 6:
-            reasons.append(f"发布 {age_hours:.0f} 小时内，闲鱼最新排序还在前排")
-        elif age_hours <= 24:
-            reasons.append("发布一天内，首轮曝光还没走完")
-        elif age_hours > 2160:
+        if age_hours > 2160:
             flags.append("挂了 90 天以上")
             reasons.append(f"发布已 {days} 天，挂了 90 天以上，按无人问津处理")
         elif age_hours > 1440:
@@ -667,27 +689,35 @@ def score_item(
         hard = True
 
     # 8) 商品属性（名称只用于搜索，不参与判定）
-    #    少数没写 -8/项（上限 -16）；写了别的值、或多数对不上 -30 ——后者是另一台机器。
+    #    漏写 -8/项（上限 -16）；写了别的值 / 一项都没命中 -30，不进商品库。
     banned_hits = [token for token in exclude_tokens(note) if token in _fold_spec(title)]
     if banned_hits:
         flags.append("含排除词")
         reasons.append("标题包含备注排除词：" + "、".join(banned_hits[:3]))
         breakdown["匹配"] = MATCH_NOTE_BANNED
         hard = True          # 用户明确排除的东西，不该只是扣点分了事
-    elif match.wrong:
+    elif match.conflict:
         breakdown["匹配"] = MATCH_WRONG
-        if match.conflict:
-            flags.append("规格冲突：" + "、".join(match.conflict[:3]))
-            reasons.append("商品属性写了别的值：" + "、".join(match.conflict[:4]))
-        if match.absent:
-            flags.append("属性未写：" + "、".join(match.absent[:3]))
-            reasons.append(
-                "商品属性多数没提：" + "、".join(match.absent[:4]) + "，按不是同一台机器处理"
-            )
+        flags.append("规格冲突：" + "、".join(match.conflict[:3]))
+        reasons.append("商品属性写了别的值：" + "、".join(match.conflict[:4]))
+    elif match.hide:
+        breakdown["匹配"] = MATCH_WRONG
+        flags.append("属性全未命中：" + "、".join(match.absent[:3]))
+        reasons.append("关注属性一项都没命中：" + "、".join(match.absent[:4]))
     elif match.absent:
         breakdown["匹配"] = max(MATCH_ABSENT_CAP, MATCH_ABSENT_EACH * len(match.absent))
         flags.append("属性未写：" + "、".join(match.absent[:3]))
         reasons.append("商品属性没提：" + "、".join(match.absent[:4]))
+
+    # 9) AI 加减分：只在复核过且未过期时传入，规则重算时原样带上
+    if ai_hard:
+        hard = True
+        flags.append("AI 确认硬伤")
+        reasons.append("AI 从描述或实拍确认有硬伤")
+    delta = clamp_ai_delta(ai_delta, hard=ai_hard)
+    if delta:
+        breakdown["AI"] = delta
+        reasons.append(f"AI 对价格/成色/卖家修正 {delta:+d}")
 
     # 汇总：基础分 + 各维度，一次性封顶；封顶差额单独记一行，保证明细能加回总分
     raw = BASE_SCORE + sum(breakdown.values())
@@ -716,4 +746,5 @@ def score_item(
         market=market,
         spec_key=spec or market.spec_key,
         discount_pct=discount,
+        match_state=match.state,
     )

@@ -38,9 +38,9 @@
 
 - `POST /api/watches` body = 商品名/商品属性/筛选/间隔等（`name` 必填，`keyword` 可空）。
   `name` 只用于闲鱼模糊搜索；`keyword` 是商品属性（空格/逗号分隔），搜索时拼在名称后面，
-  本地评分只判定这些属性：写了别的规格（2K↔1080P、144Hz↔60Hz、16寸↔13.3寸）或多数对不上
-  按另一台机器处理（-30、封顶 45、不与行情比价），少数没写 -8/项（上限 -16）。
-  `ai_criteria` 只给过线后的 AI 复核看，不参与规则打分；改过会把该关注下已有 AI 结论标成过期。
+  本地评分只判定这些属性：写了别的规格（2K↔1080P、144Hz↔60Hz、16寸↔13.3寸）或一项都没命中
+  不进商品库（仍评分写库，避免反复入队）；漏写 -8/项（上限 -16）。
+  `ai_criteria` 只给过线后的 AI 复核看，不参与规则打分；改过会把该关注下已有 AI 复核标成过期。
 - `POST /api/watches/generate-criteria` body `{"name","keyword","note"}` → `{"criteria":"..."}`：
   用当前 AI 配置按商品名生成一份分析标准，不落库。无 Key 时 400。
 - `PATCH /api/watches/{id}` 局部更新。若 `keyword`（商品属性）发生变化，会自动把本关注下
@@ -66,14 +66,13 @@
 
 ## 商品
 
-`GET /api/items?watch_id=1&min_score=60&search=&limit=40&offset=0&order=ai|score|new|publish|price|discount&feedback=&include_gone=&ai=buy|watch|skip|none|stale|conflict`
+`GET /api/items?watch_id=1&min_score=60&search=&limit=40&offset=0&order=score|new|publish|price|discount&feedback=&include_gone=&ai=none|stale|done`
 
-- `order=ai`：AI 结论优先（buy > watch > 未复核/过期 > skip），同档按 `ai_score`、规则分、发现时间排序；
-  没有 AI 结论时退化为分数排序。
+- 默认 `order=score`：按合成分（规则分 + 未过期 `ai_delta`）排序。`order=ai` 仍接受，但已退化为分数排序。
 - `order=publish`：卖家发布时间优先（`publish_at` 倒序）；没有发布时间的条目用「第一次被发现」的时间兜底。
   和 `new` 的区别：`new` 按猎手第一次扫到的时间，`publish` 按卖家实际发布时间。
-- `ai=` 筛选：`buy/watch/skip`（仅最新结论）、`none`（没复核）、`stale`（结论过期）、
-  `conflict`（规则分 ≥65 却判 skip，或规则分 <50 却判 buy）。
+- `ai=` 筛选：`none`（没复核或没有 `ai_delta`）、`stale`（复核过期）、`done`（未过期且有 `ai_delta`）。
+- 规格写错（`match_state=conflict`）或关注属性一项都没命中（`miss`）默认不返回，和已售一样。
 
 默认只返回在售商品（`sold_at IS NULL`）；`include_gone=1` 连已售/下架一起返回。
 手动标成「已成交」的商品也算不在售（`sold_reason="已成交"`、`sold_source="feedback"`），
@@ -94,9 +93,10 @@
   "score": 82, "verdict": "强烈推荐", "discount_pct": 18.4, "market_median": 2600,
   "market_count": 9, "flags_json": ["包邮"], "reasons_json": ["比同规格下四分位低 18.4%（...）"],
   "breakdown_json": {"价格": 23.5, "成色": 9.9, "卖家": 5.4, "风险": -2},
-  "llm": {"verdict": "buy", "summary": "...", "ask_seller": "...",
+  "llm": {"ai_delta": 6, "summary": "...", "ask_seller": "...",
           "product_model": "vivo X200 Pro 16+512", "retail_price": 5299,
-          "retail_discount_pct": 58.5, "retail_bonus": 2} | null
+          "retail_discount_pct": 58.5, "retail_bonus": 2} | null,
+  "match_state": "ok"
 }
 ```
 
@@ -109,7 +109,7 @@
 `GET /api/items/{item_id}?watch_id=1` →
 `{"item": {...}, "scores": [...], "selected_score": {...}, "snapshots": [...], "seller": {...},
 "messages": [...], "chat": [...], "followups": [...], "market": {...}, "price_track": {...},
-"competitors": [...], "prompt_version": "hunter-adj-5"}`
+"competitors": [...], "prompt_version": "hunter-adj-6"}`
 
 - `selected_score`：传 `watch_id` 时取该关注下的评分；该关注没给这条打过分则为 `null`
   （不会退回别的关注）。不传时取分数最高的那条。
@@ -121,19 +121,20 @@
   不参与规则分。
 
 `scores[]` 每项：`{"watch_id", "score", "verdict", "market_median", "market_p25", "market_p75",
-"market_min", "market_max", "market_basis", "market_count", "discount_pct", "breakdown_json",
-"flags_json", "reasons_json", "llm_json", "llm", "llm_verdict", "llm_confidence", "llm_ai_score",
-"llm_stale", "llm_at"}`。
+"market_min", "market_max", "market_basis", "market_count", "discount_pct", "match_state",
+"breakdown_json", "flags_json", "reasons_json", "llm_json", "llm", "llm_verdict", "llm_confidence",
+"llm_ai_score", "llm_stale", "llm_at"}`。
 
-`llm_stale=true` 表示价格/描述/成色/卖家信息变过，旧结论不可靠；`prompt_version` 与
-`/api/health` 不一致时也视为旧版结论。
+`match_state` 为 `ok | absent | conflict | miss`。`llm_stale=true` 表示价格/描述/成色/卖家信息变过，
+旧复核不可靠且不再并进总分；`prompt_version` 与 `/api/health` 不一致时也视为旧版复核。
+`llm_ai_score` 存并进总分的 `ai_delta`（不是 0–100 的独立 AI 分）；`llm_verdict` 是旧结论残留，不参与排序。
 
 `llm` 里的一手价字段：`product_model`（识别出的型号）、`retail_price`（同配置全新参考价）、
 `retail_price_basis`（口径）、`retail_price_source`（`field`=模型直接填的数字，`basis`=从口径文字兜底提取，
 `web`=联网查价）、`retail_price_url`（联网查价的来源链接）、`retail_confidence`、`retail_discount_pct`
-（后端按 `(retail_price - 现价) / retail_price` 重算，负值表示标价高于一手价）、`retail_bonus`（对 AI 分的修正，
+（后端按 `(retail_price - 现价) / retail_price` 重算，负值表示标价高于一手价）、`retail_bonus`（对 `ai_delta` 的修正，
 -6 ~ +6）、`retail_used`（false 表示只展示不计分）、`retail_note`（不计分原因）。
-`ai_score_base` 是修正前的模型原始分，`llm_ai_score` 是修正后的最终分（用于「AI 优先」排序）。
+`ai_delta_base` 是折扣修正前的模型原始加减分，`llm_ai_score` / `ai_delta` 是裁剪后并进总分的值。
 
 `POST /api/items/{item_id}/feedback` body `{"feedback": "good|bad|deal|", "note": ""}`。
 标 `deal` 会同时把商品收起（`sold_source="feedback"`）；改成其它值或清空会恢复在售，
@@ -157,8 +158,8 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 `{"llm": {...}, "watch_id": 1, "followups": [...]}`
 
 把卖家在闲鱼里的回复交给 AI，结合上一轮结论、竞品、实拍图和历史对话重新判断；
-只读分析，不会给卖家发任何消息。`text` 1–2000 字；成功后有合法 verdict 时才覆盖原评分，
-失败会保留旧结论并把错误写进对话。对话存在 `ai_followups` 表，详情接口按关注返回。
+只读分析，不会给卖家发任何消息。`text` 1–2000 字；成功后有合法 `ai_delta` 时才覆盖原复核并重算合成分，
+失败会保留旧复核并把错误写进对话。对话存在 `ai_followups` 表，详情接口按关注返回。
 
 `POST /api/items/{item_id}/contact` body
 `{"text": "想问卖家的话", "request_id": "<uuid>", "watch_id": 1}`
@@ -198,15 +199,15 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 - `POST /api/chat/monitor/run` → 立即触发一轮只读监听，返回
   `{"inbox": 5, "conversations": 3, "new": 1, "failed": 0}` 或 `{"skipped": true, "reason": "..."}`。
 - `POST /api/chat/auto-send/preview?limit=5` → 预览自动发送候选与 AI 开场白，**绝不发送**：
-  `{"items": [{item_id, title, price, seller_id, score, llm_verdict, greeting}], "count": 3}`。
+  `{"items": [{item_id, title, price, seller_id, score, greeting}], "count": 3}`。
 - `POST /api/chat/auto-send/run` → 手动触发一轮自动发送（每轮最多 1 条，仍受总开关/额度/风控约束）。
 
 `POST /api/items/review` body `{"item_ids": ["1094..."], "limit": 8}`
 
-手动批量 AI 复核当前列表：只挑「没结论或结论过期」的条目，一批最多 12 条（默认 8），
-逐条调用大模型并写回结论，完成后通过 `/api/events` 推送 `items_changed`。
+手动批量 AI 复核当前列表：只挑「没 `ai_delta` 或复核过期」的条目，一批最多 12 条（默认 8），
+逐条调用大模型并写回合成分，完成后通过 `/api/events` 推送 `items_changed`。
 不访问闲鱼；无 Key 时返回 400。返回 `{"started": true, "queued": 4}`；
-全部都有最新结论时返回 `{"started": false, "queued": 0, "reason": "..."}`。
+全部都有最新复核时返回 `{"started": false, "queued": 0, "reason": "..."}`。
 
 `POST /api/items/recheck?limit=15` → `{"started": true, "queued": 15, "remaining": 45}`
 
@@ -222,8 +223,7 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 - `POST /api/accounts/{name}/login` → 打开扫码窗口，返回 `{"started": true}`
 - `GET /api/accounts/{name}/status` → `{"pending": bool, "logged_in": bool, "detail": "..."}`
 - `POST /api/accounts/{name}/import` body `{"path": "/abs/path.json"}`
-- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才每轮自动复核；`contact_enabled="0"` 时禁止发消息。`search_provider` 默认 `deepseek`（复用 `has_llm_key`），`has_search_key` 只对博查/Tavily/Serper 有意义。
-- `llm_gate_alerts="1"`：AI 判定放弃（置信度 ≥0.6）的条目不推送；没复核/过期/低置信度照推
+- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才每轮自动复核；`contact_enabled="0"` 时禁止发消息。`search_provider` 默认 `deepseek`（复用 `has_llm_key`），`has_search_key` 只对博查/Tavily/Serper 有意义。推送只看合成分是否过线，不再用独立 AI 结论拦截。
 - `llm_competitor_n`：每次复核带几条同规格竞品进 prompt（1–8，默认 6）
 - `llm_vision_enabled="1"`：是否把实拍图发给多模态模型；`llm_max_images` 控制张数（0–5，默认 3）
 - `seller_profile_pages="2"` / `seller_profile_ttl_hours="24"` / `seller_profile_budget="8"`：

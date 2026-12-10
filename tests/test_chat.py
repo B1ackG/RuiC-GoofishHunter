@@ -48,7 +48,7 @@ def _seed_scored_item(fresh_db, *, item_id="1001", seller_id="9001", score=90, v
     repo.item_upsert_card(_item(item_id=item_id, seller_id=seller_id))
     repo.score_upsert(item_id, watch.id, ScoreResult(score=score, verdict="强烈推荐",
                                                     market=MarketStats(count=5, median=2600)))
-    repo.score_set_llm(item_id, watch.id, {"verdict": verdict, "confidence": 0.8, "ai_score": score})
+    repo.score_set_llm(item_id, watch.id, {"ai_delta": 4, "confidence": 0.8})
     repo.account_ensure("default")
     return watch.id
 
@@ -84,10 +84,10 @@ def test_auto_send_candidates_filters(fresh_db):
     _seed_scored_item(fresh_db, item_id="1003", seller_id="9003", score=95, verdict="skip")
     _seed_scored_item(fresh_db, item_id="1004", seller_id="encrypted", score=99, verdict="buy")
 
-    rows = repo.auto_send_candidates(85, True, 10)
-    assert [row["item_id"] for row in rows] == ["1001"]
-    rows = repo.auto_send_candidates(85, False, 10)
+    rows = repo.auto_send_candidates(85, 10)
     assert {row["item_id"] for row in rows} == {"1001", "1003"}
+    rows = repo.auto_send_candidates(90, 10)
+    assert [row["item_id"] for row in rows] == ["1003", "1001"]
 
 
 async def test_greeting_template_and_no_key(fresh_db):
@@ -165,7 +165,6 @@ async def test_auto_send_disabled_then_one_per_cycle(fresh_db):
         "chat_auto_send_enabled": "1",
         "chat_greeting_template": "你好，这台还在吗？",
         "chat_auto_send_min_score": "85",
-        "chat_auto_send_require_buy": "1",
         "chat_auto_send_daily_limit": "10",
     })
     result = await pipeline.auto_send_greetings()

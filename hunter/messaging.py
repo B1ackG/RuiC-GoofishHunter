@@ -112,9 +112,8 @@ def _verdict_text(llm_json: Any, verdict: Any) -> str:
     if not isinstance(llm_json, dict):
         return f"规则结论：{verdict or '未知'}"
     bits = []
-    if llm_json.get("verdict"):
-        bits.append({"buy": "值得买", "watch": "再观察", "skip": "放弃"}.get(
-            str(llm_json["verdict"]), str(llm_json["verdict"])))
+    if llm_json.get("ai_delta") is not None:
+        bits.append(f"AI 加减 {int(llm_json['ai_delta']):+d}")
     if llm_json.get("summary"):
         bits.append(str(llm_json["summary"])[:80])
     if llm_json.get("missing_info"):
