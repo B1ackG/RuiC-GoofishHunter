@@ -931,6 +931,137 @@ def test_notify_skips_when_merged_score_below_min(fresh_db, monkeypatch):
     assert sent == [] and calls == []
 
 
+def _scan_watch(monkeypatch, *, llm_auto, min_score=70, notify=True, use_llm=True):
+    repo.settings_set({"llm_auto": "1" if llm_auto else "0", "quiet_hours": ""})
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    watch = repo.watch_create(Watch(
+        name="vivo", keyword="vivo x200 pro", pages=1, interval_sec=300,
+        min_score=min_score, notify=notify, use_llm=use_llm,
+    ))
+    for index, price in enumerate([2400, 2500, 2600, 2550]):
+        item_id = f"seed-{index}"
+        repo.item_upsert_card(_card(item_id, price))
+        repo.snapshot_add(item_id, watch.id, price, 1)
+    pipeline = Pipeline(hub=FakeHub())
+    monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: FakeAPI([_card("1001", 2200)]))
+    return watch, pipeline
+
+
+def test_scan_defers_notify_when_auto_llm_on(fresh_db, monkeypatch):
+    watch, pipeline = _scan_watch(monkeypatch, llm_auto=True)
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"desktop": True}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    result = asyncio.run(pipeline.run_watch(watch.id))
+    assert result["status"] == "ok"
+    assert result["scored"] == 1
+    assert result["alerted"] == 0
+    assert calls == []
+    assert not repo.alert_exists("1001", watch.id, 2200)
+
+
+def test_scan_notifies_immediately_when_auto_llm_off(fresh_db, monkeypatch):
+    watch, pipeline = _scan_watch(monkeypatch, llm_auto=False, min_score=60)
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"desktop": True}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    result = asyncio.run(pipeline.run_watch(watch.id))
+    assert result["status"] == "ok"
+    assert result["alerted"] == 1
+    assert calls
+    assert repo.alert_exists("1001", watch.id, 2200)
+
+
+def test_idle_ai_notifies_when_merged_score_still_passes(fresh_db, monkeypatch):
+    watch, pipeline = _scan_watch(monkeypatch, llm_auto=True, min_score=70)
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"desktop": True}
+
+    async def fake_adjudicate(**kwargs):
+        return {"ai_delta": 4, "confidence": 0.8, "summary": "值得聊",
+                "missing_info": [], "risks": [], "ask_seller": "能验机吗", "condition": "好"}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    asyncio.run(pipeline.run_watch(watch.id))
+    assert calls == []
+    idle = asyncio.run(pipeline.adjudicate_idle())
+    assert idle.get("ok") == 1
+    assert calls
+    row = repo.score_get("1001", watch.id)
+    assert row["score"] >= 70
+    assert repo.alert_exists("1001", watch.id, 2200)
+
+    sent_again = asyncio.run(pipeline._notify(watch, [{
+        "item": repo.item_get("1001"),
+        "score": {"score": row["score"], "verdict": row["verdict"], "reasons": [], "flags": []},
+    }]))
+    assert sent_again == []
+    assert len(calls) == 1
+
+
+def test_idle_ai_skips_notify_when_score_drops_below_min(fresh_db, monkeypatch):
+    watch, pipeline = _scan_watch(monkeypatch, llm_auto=True, min_score=70)
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"desktop": True}
+
+    async def fake_adjudicate(**kwargs):
+        return {"ai_delta": -20, "hard": True, "confidence": 0.9, "summary": "硬伤",
+                "missing_info": [], "risks": ["进水"], "ask_seller": "", "condition": "差"}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    asyncio.run(pipeline.run_watch(watch.id))
+    idle = asyncio.run(pipeline.adjudicate_idle())
+    assert idle.get("ok") == 1
+    assert repo.score_get("1001", watch.id)["score"] < 70
+    assert calls == []
+    assert not repo.alert_exists("1001", watch.id, 2200)
+
+
+def test_manual_adjudicate_notifies_when_score_passes(fresh_db, monkeypatch):
+    repo.settings_set({"quiet_hours": ""})
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
+                                    min_score=60, notify=True, use_llm=True))
+    detail = asyncio.run(FakeAPI([]).detail("1001"))
+    repo.item_upsert_card(_card("1001", 2200), detail)
+    repo.score_upsert("1001", watch.id, ScoreResult(
+        score=82, verdict="强烈推荐",
+        market=MarketStats(count=60, median=2500, p25=2400, p75=2600)))
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append(title)
+        return {"desktop": True}
+
+    async def fake_adjudicate(**kwargs):
+        return {"ai_delta": 6, "confidence": 0.8, "summary": "值得",
+                "missing_info": [], "risks": [], "ask_seller": "能验机吗", "condition": "好"}
+
+    monkeypatch.setattr("hunter.pipeline.send", fake_send)
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_item("1001"))
+    assert result["llm"]["ai_delta"] == 6
+    assert (result.get("score") or {}).get("score", 0) >= 60
+    assert calls
+    assert repo.alert_exists("1001", watch.id, 2200)
+
+
 def test_web_price_fallback_fills_missing_retail(monkeypatch):
     from hunter.scoring import llm, websearch
 

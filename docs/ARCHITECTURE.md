@@ -19,13 +19,13 @@ flowchart LR
     E --> F[(SQLite<br/>items/snapshots)]
     F --> G[市场基准<br/>scoring/market.py]
     G --> H[规则打分<br/>scoring/rules.py]
-    H --> I{分数过线?}
+    H --> L[(scores 表)]
+    H --> I{过线且不用等 AI?}
     I -- 是 --> K[通知<br/>notify.py]
-    I -- 否 --> L[(scores 表)]
     A --> J[闲时 AI 复核<br/>scoring/llm.py]
     J --> L
     J --> K
-    K --> M[ntfy / Bark / TG / 企微 / Webhook]
+    K --> M[系统通知 / ntfy / Bark / TG / 企微 / Webhook]
     F --> N[Web API<br/>web/app.py]
     L --> N
     N --> O[Vue 界面]
@@ -47,8 +47,8 @@ flowchart LR
 4. 列表卡按 `item_id` 全局 upsert；只有「首次进入该关注」或「价格变化」才写 `snapshots`。改商品属性保存时，旧商品里不再命中新属性的条目会自动从该关注移除；只清本关注关联，独占旧商品连同 `items`/聊天记录删除，共享商品保留。
 5. 需要重算的商品（新上/降价/从未评分）才抓详情；已有评分的用缓存按新中位价重算规则分，不抓详情。
 6. 市场基准：近 30 天该关注下、**标题命中关键词**的在售最新价，按**存储容量**分桶，取中位数/四分位并去极端值。
-7. 规则打分 → 写 `scores` → 合成分过线且「该商品该价格没推过」才通知。规格写错或属性全未命中仍写库，但不进商品库。
-8. 打开自动复核后，调度器在没有扫描、没有评分的闲时，只挑目前在跑的关注下分数 ≥60 的前 N 条交给 AI。暂停的关注不复核。复核前可补该卖家在售/评价；扫描一旦开始，未做完的让路。`ai_delta` 写回 `scores.llm_json` 并立刻重算合成分，过线且没推过的会补发通知。
+7. 规则打分 → 写 `scores`。没开自动 AI 时，合成分过线且「该商品该价格没推过」就通知。规格写错或属性全未命中仍写库，但不进商品库。
+8. 打开自动复核后，扫描阶段不推。调度器在没有扫描、没有评分的闲时，只挑目前在跑的关注下分数 ≥60 的前 N 条交给 AI。暂停的关注不复核。复核前可补该卖家在售/评价；扫描一旦开始，未做完的让路。`ai_delta` 写回 `scores.llm_json` 并立刻重算合成分，仍过线且没推过的才通知。
 9. `runs` 记录本轮 found/new/scored/alerted 与错误；`logbus` 同时推 SSE 给界面。
 
 ## 4. 打分公式
@@ -169,7 +169,7 @@ hunter/
   pipeline.py      一次扫描的编排 + 会话监听 / 自动发送
   scheduler.py     asyncio 调度（扫描 / 监听 / 自动发送 / 闲时复核）
   messaging.py     AI 开场白与回复建议（只生成，不发送）
-  notify.py        渠道 + 去重 + 静默时段
+  notify.py        渠道 + 去重 + 静默时段（含 Windows 系统 Toast）
   login.py         扫码登录 / 登录态导入
   logbus.py        事件总线（文件 + SSE）
   goofish/

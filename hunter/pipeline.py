@@ -115,7 +115,12 @@ class Pipeline:
                 checked, gone = await self._sweep_status(api, watch, cards, settings)
                 stats["status_checked"] = checked
                 stats["gone"] = gone
-                alerts = await self._notify(watch, scored)
+                if self._defer_scan_notify(watch, settings):
+                    alerts = []
+                    notify_tail = "，过线的等 AI 复核后再推"
+                else:
+                    alerts = await self._notify(watch, scored)
+                    notify_tail = f"，{len(alerts)} 条推送"
                 stats["alerted"] = len(alerts)
 
                 account_row = repo.account_get_by_name(account)
@@ -129,7 +134,7 @@ class Pipeline:
                 repo.run_finish(run_id, status="ok", stats_json=stats, **stats)
                 self._risk_clear(account)
                 tail = f"，{stats['deferred']} 条排队等下一轮" if stats["deferred"] else ""
-                BUS.emit("ok", f"「{watch.name}」完成：{len(scored)} 条已评分，{len(alerts)} 条推送{tail}",
+                BUS.emit("ok", f"「{watch.name}」完成：{len(scored)} 条已评分{notify_tail}{tail}",
                          watch=watch.name)
                 return {"run_id": run_id, "status": "ok", **stats}
 
@@ -961,6 +966,23 @@ class Pipeline:
         return {"checked": checked, "gone": gone}
 
     # ------------------------------------------------------------------ 通知
+    @staticmethod
+    def _defer_scan_notify(watch: Watch, settings: dict) -> bool:
+        """开了自动 AI 时，扫描阶段不推，等复核完再按合成分决定。"""
+        return bool(
+            watch.use_llm
+            and settings.get("llm_auto", "0") == "1"
+            and llm.enabled(settings)
+        )
+
+    async def _notify_after_llm(self, watch: Optional[Watch], entry: dict,
+                                payload: Optional[dict]) -> None:
+        if not watch or not payload:
+            return
+        if payload.get("error") or payload.get("ai_delta") is None:
+            return
+        await self._notify(watch, [entry])
+
     async def _notify(self, watch: Watch, scored: list[dict]) -> list[dict]:
         if not scored or not watch.notify:
             return []
@@ -1057,7 +1079,7 @@ class Pipeline:
                         self._commit_llm(item_id, watch, entry, payload)
                     if payload and not payload.get("error") and payload.get("ai_delta") is not None:
                         ok += 1
-                        await self._notify(watch, [entry])
+                        await self._notify_after_llm(watch, entry, payload)
                     else:
                         fail += 1
                         err = (payload or {}).get("error") or "无返回"
@@ -1109,6 +1131,7 @@ class Pipeline:
         if payload is None:
             return {"error": "AI 没有返回结果"}
         self._commit_llm(item_id, watch, entry, payload)
+        await self._notify_after_llm(watch, entry, payload)
         delta = payload.get("ai_delta")
         note = payload.get("error") or (f"{delta:+d} 分" if delta is not None else "无加减分")
         BUS.emit("info", f"AI 复核：{entry['item'].get('title', '')[:24]} → {note}", item=item_id,
@@ -1225,6 +1248,7 @@ class Pipeline:
                 payload = await self._llm_call(entry, watch, settings, force_profile=True)
                 if payload and payload.get("ai_delta") is not None and not payload.get("error"):
                     self._commit_llm(item_id, watch, entry, payload)
+                    await self._notify_after_llm(watch, entry, payload)
                     ok += 1
                 else:
                     fail += 1

@@ -3,16 +3,26 @@
 设计要点：
 - 只在分数过线时发，不重复发（同一商品同一分数只发一次）；
 - 消息里一定带「市场价 + 省了多少 + 卖家画像 + 该问什么」；
-- 静默时段只入站内收件箱，不推手机。
+- 静默时段只入站内收件箱，不推手机；
+- desktop 渠道走本机系统 Toast，弹在当前虚拟桌面。
 """
 from __future__ import annotations
 
+import asyncio
+import os
+import subprocess
+import tempfile
 from datetime import datetime, time as dtime
-from typing import Optional
 
 import httpx
 
 from hunter.logbus import BUS
+
+# 已注册的 PowerShell AUMID：未打包应用也能弹出 Toast。
+_POWERSHELL_AUMID = (
+    r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+)
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def in_quiet_hours(spec: str) -> bool:
@@ -88,8 +98,17 @@ async def send(title: str, body: str, settings: dict[str, str]) -> dict[str, boo
     if not channels:
         return {}
     results: dict[str, bool] = {}
+    remote = [channel for channel in channels if channel != "desktop"]
+    if "desktop" in channels:
+        try:
+            results["desktop"] = await asyncio.to_thread(_send_desktop, title, body)
+        except Exception as exc:  # noqa: BLE001
+            results["desktop"] = False
+            BUS.emit("warn", f"通知 desktop 发送失败：{exc}")
+    if not remote:
+        return results
     async with httpx.AsyncClient(timeout=12) as client:
-        for channel in channels:
+        for channel in remote:
             try:
                 results[channel] = await _send_one(client, channel, title, body, settings)
             except Exception as exc:  # noqa: BLE001
@@ -146,6 +165,112 @@ async def _send_one(client: httpx.AsyncClient, channel: str, title: str, body: s
         return response.status_code < 300
 
     return False
+
+
+def _send_desktop(title: str, body: str) -> bool:
+    """当前虚拟桌面弹出系统 Toast。提示音只是附属，不算成功。"""
+    if os.name != "nt":
+        return False
+    shown = _show_windows_toast(title, body)
+    if shown:
+        _beep()
+    return shown
+
+
+def _beep() -> bool:
+    try:
+        import winsound
+        winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _first_url(text: str) -> str:
+    for line in text.splitlines():
+        bit = line.strip()
+        if bit.startswith("http://") or bit.startswith("https://"):
+            return bit
+    return ""
+
+
+def _xml_escape(text: str) -> str:
+    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&apos;"))
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _toast_xml(title: str, body: str, launch: str) -> str:
+    visual_body = "\n".join(body.splitlines()[:6])[:400]
+    launch_attr = ""
+    if launch:
+        launch_attr = f' activationType="protocol" launch="{_xml_escape(launch)}"'
+    return (
+        f"<toast{launch_attr}>"
+        "<visual><binding template=\"ToastGeneric\">"
+        f"<text>{_xml_escape(title[:120])}</text>"
+        f"<text>{_xml_escape(visual_body)}</text>"
+        "</binding></visual>"
+        '<audio silent="true"/>'
+        "</toast>"
+    )
+
+
+def _temp_text(prefix: str, suffix: str, content: str) -> str:
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=suffix, prefix=prefix, delete=False, encoding="utf-8",
+    ) as handle:
+        handle.write(content)
+        return handle.name
+
+
+def _powershell(script: str, timeout: int = 20) -> bool:
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-STA",
+             "-WindowStyle", "Hidden", "-Command", script],
+            capture_output=True, text=True, timeout=timeout,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except Exception as exc:  # noqa: BLE001
+        BUS.emit("warn", f"本机通知发送失败：{exc}")
+        return False
+    if completed.returncode == 0:
+        return True
+    err = (completed.stderr or completed.stdout or "").strip()
+    if err:
+        BUS.emit("warn", f"本机通知脚本失败：{err[:240]}")
+    return False
+
+
+def _show_windows_toast(title: str, body: str) -> bool:
+    xml = _toast_xml(title, body, _first_url(body))
+    path = _temp_text("hunter-toast-", ".xml", xml)
+    try:
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
+            "ContentType = WindowsRuntime] | Out-Null\n"
+            "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, "
+            "ContentType = WindowsRuntime] | Out-Null\n"
+            "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+            f"$xml.LoadXml([System.IO.File]::ReadAllText({_ps_quote(path)}, "
+            "[System.Text.Encoding]::UTF8))\n"
+            "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)\n"
+            f"$appId = {_ps_quote(_POWERSHELL_AUMID)}\n"
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier"
+            "($appId).Show($toast)\n"
+            "Start-Sleep -Milliseconds 800\n"
+        )
+        return _powershell(script, timeout=12)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def digest_text(alerts: list[dict]) -> tuple[str, str]:

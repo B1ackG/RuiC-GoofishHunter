@@ -224,7 +224,8 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 - `POST /api/accounts/{name}/login` → 打开扫码窗口，返回 `{"started": true}`
 - `GET /api/accounts/{name}/status` → `{"pending": bool, "logged_in": bool, "detail": "..."}`
 - `POST /api/accounts/{name}/import` body `{"path": "/abs/path.json"}`
-- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才在闲时（没有扫描/评分时）自动复核**目前在跑的关注**下的头部候选；`contact_enabled="0"` 时禁止发消息。`search_provider` 默认 `deepseek`（复用 `has_llm_key`），`has_search_key` 只对博查/Tavily/Serper 有意义。推送只看合成分是否过线，不再用独立 AI 结论拦截。
+- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才在闲时（没有扫描/评分时）自动复核**目前在跑的关注**下的头部候选；`contact_enabled="0"` 时禁止发消息。`search_provider` 默认 `deepseek`（复用 `has_llm_key`），`has_search_key` 只对博查/Tavily/Serper 有意义。推送只看合成分是否过线，不再用独立 AI 结论拦截。打开自动复核且该关注开了 AI 时，扫描阶段不推，等复核并进总分后再看门槛。`notify_channels` 可含 `desktop`（Windows 当前桌面系统通知 + 提示音）。
+- `POST /api/notify/test` → 按当前渠道试发一条；没勾渠道返回 400。`{"ok": true, "results": {"desktop": true}}`
 - `llm_competitor_n`：每次复核带几条同规格竞品进 prompt（1–8，默认 6）
 - `llm_vision_enabled="1"`：是否把实拍图发给多模态模型；`llm_max_images` 控制张数（0–5，默认 3）
 - `seller_profile_pages="2"` / `seller_profile_ttl_hours="24"` / `seller_profile_budget="8"`：

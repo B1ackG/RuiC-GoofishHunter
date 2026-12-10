@@ -763,6 +763,10 @@ export function putSettings(values: Record<string, string>): Promise<{ ok: boole
   return send<{ ok: boolean }>('/settings', 'PUT', { values })
 }
 
+export function testNotify(): Promise<{ ok: boolean; results: Record<string, boolean> }> {
+  return send<{ ok: boolean; results: Record<string, boolean> }>('/notify/test', 'POST')
+}
+
 export function getLogs(limit = 200): Promise<LogEvent[]> {
   return get<LogEvent[]>(`/logs${query({ limit })}`)
 }

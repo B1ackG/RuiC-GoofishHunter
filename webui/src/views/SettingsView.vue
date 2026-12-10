@@ -8,6 +8,7 @@ import {
   importLogin,
   putSettings,
   restartService,
+  testNotify,
   startLogin,
   waitUntilHealthy,
   type Account,
@@ -52,6 +53,7 @@ const importPath = ref('')
 const importing = ref(false)
 const importNote = ref<{ tone: 'ok' | 'error'; text: string } | null>(null)
 const restarting = ref(false)
+const testingNotify = ref(false)
 
 const timers = new Set<number>()
 
@@ -141,6 +143,7 @@ const accountOptions = computed(() => {
 })
 
 const channelDefs = [
+  { value: 'desktop', label: '本机系统通知', hint: '弹在你正在看的虚拟桌面，带提示音' },
   { value: 'ntfy', label: 'ntfy', hint: '推到 ntfy 主题，手机即时收到' },
   { value: 'bark', label: 'Bark', hint: 'iPhone 通知，填 Bark 地址' },
   { value: 'telegram', label: 'Telegram', hint: '机器人 Token + Chat ID' },
@@ -204,6 +207,19 @@ function saveNotify(): Promise<void> {
   return saveBlock('通知设置', ['ntfy_url', 'bark_url', 'telegram_token', 'telegram_chat', 'wecom_url', 'webhook_url', 'quiet_hours'], {
     notify_channels: channels.value.join(','),
   })
+}
+
+async function sendTestNotify(): Promise<void> {
+  testingNotify.value = true
+  try {
+    const result = await testNotify()
+    if (result.ok) toast.success('已试发：请看屏幕右下角的系统通知（通知中心）')
+    else toast.error('试发没有发出去：先勾渠道并保存，Windows 才支持本机系统通知')
+  } catch (problem) {
+    toast.error(errorMessage(problem))
+  } finally {
+    testingNotify.value = false
+  }
 }
 
 function saveAi(): Promise<void> {
@@ -575,7 +591,7 @@ onBeforeUnmount(() => {
           <div>
             <h2 class="font-display text-[17px] font-semibold text-ink">通知</h2>
             <p class="mt-1 text-[11.5px] leading-relaxed text-ink-2">
-              只有过线的商品才推。静默时段内只落站内账本，不推手机。
+              打开自动 AI 后，等复核完合成分仍过线才推。静默时段只落站内账本。网页在另一个虚拟桌面时，勾「本机系统通知」。
             </p>
           </div>
         </div>
@@ -609,7 +625,7 @@ onBeforeUnmount(() => {
         </div>
 
         <p v-if="noChannel" class="mt-2.5">
-          <InlineNote tone="muted">一个渠道都没勾：过线的商品只会落在本站账本里，不会推手机。</InlineNote>
+          <InlineNote tone="muted">一个渠道都没勾：过线的商品只会落在本站账本里，不会弹窗也不会推手机。</InlineNote>
         </p>
 
         <div class="mt-4 grid gap-4 sm:grid-cols-2">
@@ -656,6 +672,14 @@ onBeforeUnmount(() => {
             当前静默：<span class="num">{{ quietHours }}</span>；这段时间里过线的商品只进账本，不打扰你。
           </p>
           <div class="flex items-center gap-3">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm h-8"
+              :disabled="testingNotify || noChannel"
+              @click="sendTestNotify"
+            >
+              {{ testingNotify ? '试发中…' : '试发一条' }}
+            </button>
             <button type="button" class="btn btn-primary btn-sm h-8" @click="saveNotify">保存通知</button>
           </div>
         </div>
@@ -666,7 +690,7 @@ onBeforeUnmount(() => {
           <div>
             <h2 class="font-display text-[17px] font-semibold text-ink">AI 与阈值</h2>
             <p class="mt-1 text-[11.5px] leading-relaxed text-ink-2">
-              默认纯手动：在商品详情里点「让 AI 复核」只分析那一条。打开自动复核后，会在闲时（没有扫描、没有评分时）只挑目前在跑的关注下 ≥60 分的前 N 条送 AI；暂停的关注不花这份钱。
+              默认纯手动：在商品详情里点「让 AI 复核」只分析那一条。打开自动复核后，会在闲时（没有扫描、没有评分时）只挑目前在跑的关注下 ≥60 分的前 N 条送 AI，复核完合成分仍过线才推送；暂停的关注不花这份钱。
             </p>
           </div>
         </div>

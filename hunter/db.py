@@ -286,7 +286,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_fp ON chat_messages(fingerprint);
 """
 
 DEFAULT_SETTINGS = {
-    "notify_channels": "",          # 逗号分隔：ntfy,bark,telegram,webhook,wecom
+    "notify_channels": "",          # 逗号分隔：desktop,ntfy,bark,telegram,webhook,wecom
     "ntfy_url": "",
     "bark_url": "",
     "telegram_token": "",

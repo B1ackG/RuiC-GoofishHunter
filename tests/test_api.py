@@ -209,6 +209,30 @@ def test_settings_masks_search_key(fresh_db):
     assert repo.settings_all()["search_api_key"] == "sk-search"
 
 
+def test_notify_test_requires_channel(fresh_db):
+    repo.settings_set({"notify_channels": ""})
+    response = client.post("/api/notify/test")
+    assert response.status_code == 400
+    assert "通知渠道" in response.json()["detail"]
+
+
+def test_notify_test_sends_when_channel_set(fresh_db, monkeypatch):
+    repo.settings_set({"notify_channels": "desktop"})
+    calls = []
+
+    async def fake_send(title, body, settings):
+        calls.append((title, body, settings.get("notify_channels")))
+        return {"desktop": True}
+
+    monkeypatch.setattr("hunter.web.app.notify_send", fake_send)
+    response = client.post("/api/notify/test")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["results"] == {"desktop": True}
+    assert calls and "试发" in calls[0][0]
+
+
 def test_items_list_exposes_retail_price(fresh_db):
     """商品库列表直接读 llm.retail_price 展示一手价，不额外查详情。"""
     watch = _watch()

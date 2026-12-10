@@ -24,6 +24,7 @@ from hunter.logbus import BUS
 from hunter.login import check_login, interactive_login
 from hunter.messaging import generate_greeting
 from hunter.models import Watch, now_iso
+from hunter.notify import send as notify_send
 from hunter.pipeline import Pipeline
 from hunter.scheduler import Scheduler
 from hunter.scoring import llm
@@ -752,6 +753,19 @@ async def put_settings(payload: SettingsIn):
             values.pop(key)
     repo.settings_set(values)
     return {"ok": True}
+
+
+@app.post("/api/notify/test")
+async def notify_test():
+    settings = repo.settings_all()
+    channels = [chunk.strip() for chunk in (settings.get("notify_channels") or "").split(",")
+                if chunk.strip()]
+    if not channels:
+        raise HTTPException(400, "还没勾选通知渠道：先勾一个并点「保存通知」")
+    title = "【试发】闲鱼猎手 · 本机通知"
+    body = "如果你在另一个虚拟桌面也能看到这条，渠道就通了。\nhttps://www.goofish.com/"
+    results = await notify_send(title, body, settings)
+    return {"ok": any(results.values()), "results": results}
 
 
 # --------------------------------------------------------------------------- 实时日志

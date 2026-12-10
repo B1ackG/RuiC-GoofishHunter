@@ -324,7 +324,7 @@ const scorePresets = [50, 60, 70, 80]
           <div class="flex items-center justify-between gap-3">
             <div>
               <p class="text-[12px] text-ink">推送通知</p>
-              <p class="mt-0.5 text-[10.5px] text-muted">过线后发到手机</p>
+              <p class="mt-0.5 text-[10.5px] text-muted">过线后推送；开了自动 AI 则等复核完再推</p>
             </div>
             <Toggle v-model="form.notify" label="推送通知" />
           </div>
