@@ -109,7 +109,7 @@
 `GET /api/items/{item_id}?watch_id=1` →
 `{"item": {...}, "scores": [...], "selected_score": {...}, "snapshots": [...], "seller": {...},
 "messages": [...], "chat": [...], "followups": [...], "market": {...}, "price_track": {...},
-"competitors": [...], "prompt_version": "hunter-adj-6"}`
+"competitors": [...], "prompt_version": "hunter-adj-8"}`
 
 - `selected_score`：传 `watch_id` 时取该关注下的评分；该关注没给这条打过分则为 `null`
   （不会退回别的关注）。不传时取分数最高的那条。
@@ -135,6 +135,7 @@
 （后端按 `(retail_price - 现价) / retail_price` 重算，负值表示标价高于一手价）、`retail_bonus`（对 `ai_delta` 的修正，
 -6 ~ +6）、`retail_used`（false 表示只展示不计分）、`retail_note`（不计分原因）。
 `ai_delta_base` 是折扣修正前的模型原始加减分，`llm_ai_score` / `ai_delta` 是裁剪后并进总分的值。
+`attr_match` 是 AI 对关注属性的终判（`ok|absent|conflict|miss`）；`conflict` / `miss` 会覆盖规则初筛并隐藏商品库。`attr_note` 是一句话说明。
 
 `POST /api/items/{item_id}/feedback` body `{"feedback": "good|bad|deal|", "note": ""}`。
 标 `deal` 会同时把商品收起（`sold_source="feedback"`）；改成其它值或清空会恢复在售，
@@ -223,11 +224,11 @@ AI 未配置、没有规则分或正在复核时返回 400。LLM 自身失败会
 - `POST /api/accounts/{name}/login` → 打开扫码窗口，返回 `{"started": true}`
 - `GET /api/accounts/{name}/status` → `{"pending": bool, "logged_in": bool, "detail": "..."}`
 - `POST /api/accounts/{name}/import` body `{"path": "/abs/path.json"}`
-- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才每轮自动复核；`contact_enabled="0"` 时禁止发消息。`search_provider` 默认 `deepseek`（复用 `has_llm_key`），`has_search_key` 只对博查/Tavily/Serper 有意义。推送只看合成分是否过线，不再用独立 AI 结论拦截。
+- `GET /api/settings` → 键值对 + `has_llm_key`（密钥不回传）；`llm_auto="0"` 为纯手动，`"1"` 才在闲时（没有扫描/评分时）自动复核**目前在跑的关注**下的头部候选；`contact_enabled="0"` 时禁止发消息。`search_provider` 默认 `deepseek`（复用 `has_llm_key`），`has_search_key` 只对博查/Tavily/Serper 有意义。推送只看合成分是否过线，不再用独立 AI 结论拦截。
 - `llm_competitor_n`：每次复核带几条同规格竞品进 prompt（1–8，默认 6）
 - `llm_vision_enabled="1"`：是否把实拍图发给多模态模型；`llm_max_images` 控制张数（0–5，默认 3）
 - `seller_profile_pages="2"` / `seller_profile_ttl_hours="24"` / `seller_profile_budget="8"`：
-  AI 复核前补卖家在售/评价的页数、缓存时长、每轮自动复核上限。手动点复核不受预算限制。
+  AI 复核前补卖家在售/评价的页数、缓存时长、每次闲时自动复核上限。手动点复核不受预算限制。
 - `recheck_batch_limit="15"` / `recheck_daily_budget="60"`：手动复核单批与每日额度
 - `PUT /api/settings` body `{"values": {...}}`
 - `GET /api/sellers/{seller_id}`

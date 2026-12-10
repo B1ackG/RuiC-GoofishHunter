@@ -653,6 +653,14 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
           <p v-if="llm?.condition" class="mt-1 text-[11.5px] leading-relaxed text-ink-2">
             成色判断：{{ llm?.condition }}
           </p>
+          <p
+            v-if="llm?.attr_match === 'conflict' || llm?.attr_match === 'miss'"
+            class="mt-2 rounded-[10px] border border-red/40 bg-red/5 px-3 py-2 text-[11.5px] leading-relaxed text-red"
+          >
+            属性终判：{{ llm.attr_match === 'miss' ? '关注属性对不上' : '规格不符' }}
+            <template v-if="llm.attr_note"> · {{ llm.attr_note }}</template>
+            ，已从商品库隐藏。
+          </p>
 
           <div v-if="retailInfo" class="mt-3 rounded-[10px] border border-line bg-paper px-3 py-2.5">
             <div class="flex items-start justify-between gap-2">

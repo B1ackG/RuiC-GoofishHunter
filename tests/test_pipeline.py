@@ -125,8 +125,8 @@ def test_pipeline_end_to_end(fresh_db, monkeypatch):
     assert second_api.detail_calls == 0
 
 
-def test_pipeline_adjudicates_when_notify_is_off(fresh_db, monkeypatch):
-    repo.settings_set({"llm_auto": "1"})   # 显式打开自动复核；默认是纯手动
+def test_pipeline_does_not_adjudicate_during_scan(fresh_db, monkeypatch):
+    repo.settings_set({"llm_auto": "1"})
     calls = []
 
     async def fake_adjudicate(**kwargs):
@@ -149,12 +149,16 @@ def test_pipeline_adjudicates_when_notify_is_off(fresh_db, monkeypatch):
     monkeypatch.setattr("hunter.pipeline.GoofishAPI", lambda hub, account: FakeAPI(cards))
     result = asyncio.run(pipeline.run_watch(watch.id))
     assert result["status"] == "ok"
+    assert calls == []
+    assert not (repo.score_get("1001", watch.id) or {}).get("llm")
+
+    idle = asyncio.run(pipeline.adjudicate_idle())
+    assert idle.get("ok") == 1
     assert calls
-    scored = repo.score_get("1001", watch.id)
-    assert scored["llm"]["ai_delta"] == 2
+    assert repo.score_get("1001", watch.id)["llm"]["ai_delta"] == 2
 
 
-def test_pipeline_backfills_missing_llm_on_later_run(fresh_db, monkeypatch):
+def test_pipeline_backfills_missing_llm_when_idle(fresh_db, monkeypatch):
     repo.settings_set({"llm_auto": "1"})
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: False)
     watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", pages=1,
@@ -182,6 +186,9 @@ def test_pipeline_backfills_missing_llm_on_later_run(fresh_db, monkeypatch):
     monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
     second = asyncio.run(pipeline.run_watch(watch.id))
     assert second["scored"] == 1
+    assert calls == []
+    idle = asyncio.run(pipeline.adjudicate_idle())
+    assert idle.get("ok") == 1
     assert calls
     assert repo.score_get("1001", watch.id)["llm"]["ai_delta"] == 6
 
@@ -308,6 +315,9 @@ def test_ai_review_is_manual_by_default(fresh_db, monkeypatch):
     asyncio.run(pipeline.run_watch(watch.id))
     assert calls == []
     assert not (repo.score_get("1001", watch.id) or {}).get("llm")
+    idle = asyncio.run(pipeline.adjudicate_idle())
+    assert idle.get("skipped") and idle.get("reason") == "disabled"
+    assert calls == []
 
 
 def test_manual_adjudicate_single_item(fresh_db, monkeypatch):
@@ -331,6 +341,30 @@ def test_manual_adjudicate_single_item(fresh_db, monkeypatch):
     assert result["watch_id"] == watch.id
     assert calls == [2200]
     assert repo.score_get("1001", watch.id)["llm"]["ai_delta"] == 6
+
+
+def test_ai_attr_conflict_hides_false_size_hit(fresh_db, monkeypatch):
+    watch = repo.watch_create(Watch(name="屏", keyword="16寸 2k 144hz", interval_sec=300))
+    repo.item_upsert_card(ItemCard(
+        item_id="1001", title="15.6寸 2K 144Hz 便携屏", price=2400.0,
+        price_display="¥2400", seller_id="9001", seller_nick="小明", area="江苏",
+    ))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=70, verdict="值得看", match_state="ok"))
+
+    async def fake_adjudicate(**kwargs):
+        assert kwargs.get("attributes") == "16寸 2k 144hz"
+        return {
+            "ai_delta": -12, "attr_match": "conflict", "attr_note": "15.6 不是 16 寸",
+            "confidence": 0.9, "summary": "尺寸不对",
+        }
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_item("1001"))
+    assert result["llm"]["attr_match"] == "conflict"
+    row = repo.score_get("1001", watch.id)
+    assert row["match_state"] == "conflict"
+    assert repo.items_list(watch_id=watch.id) == []
 
 
 def test_adjudicate_followup_persists_and_passes_history(fresh_db, monkeypatch):
@@ -471,6 +505,69 @@ def test_batch_adjudicate_skips_fresh_and_reviews_stale(fresh_db, monkeypatch):
     assert calls == ["stale"]
     row = repo.score_get("stale", watch.id)
     assert row["llm_ai_score"] == 0 and row["llm_stale"] is False
+
+
+def test_adjudicate_idle_only_reviews_enabled_watches(fresh_db, monkeypatch):
+    repo.settings_set({"llm_auto": "1"})
+    running = repo.watch_create(Watch(name="running", keyword="vivo x200 pro",
+                                      interval_sec=300, notify=False, use_llm=True))
+    paused = repo.watch_create(Watch(name="paused", keyword="vivo x200 pro",
+                                     interval_sec=300, notify=False, use_llm=True))
+    repo.watch_update(paused.id, {"enabled": False})
+    repo.item_upsert_card(_card("keep", 2200))
+    repo.item_upsert_card(_card("skip", 2100))
+    repo.score_upsert("keep", running.id, ScoreResult(score=80, verdict="值得看"))
+    repo.score_upsert("skip", paused.id, ScoreResult(score=95, verdict="强烈推荐"))
+    calls = []
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs["item"]["item_id"])
+        return {"ai_delta": 2, "confidence": 0.7}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_idle())
+    assert result.get("ok") == 1
+    assert calls == ["keep"]
+    assert repo.score_get("keep", running.id)["llm"]["ai_delta"] == 2
+    assert not (repo.score_get("skip", paused.id) or {}).get("llm")
+
+
+def test_adjudicate_idle_skips_when_scanning(fresh_db, monkeypatch):
+    repo.settings_set({"llm_auto": "1"})
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300))
+    repo.item_upsert_card(_card("1001", 2200))
+    repo.score_upsert("1001", watch.id, ScoreResult(score=80, verdict="值得看"))
+    pipeline = Pipeline(hub=FakeHub())
+    pipeline._running.add(watch.id)
+    result = asyncio.run(pipeline.adjudicate_idle())
+    assert result.get("skipped") and result.get("reason") == "busy"
+
+
+def test_adjudicate_idle_yields_when_scan_starts(fresh_db, monkeypatch):
+    repo.settings_set({"llm_auto": "1"})
+    watch = repo.watch_create(Watch(name="vivo", keyword="vivo x200 pro", interval_sec=300,
+                                    notify=False, use_llm=True))
+    for item_id, score in (("high", 90), ("mid", 80)):
+        repo.item_upsert_card(_card(item_id, 2200))
+        repo.score_upsert(item_id, watch.id, ScoreResult(score=score, verdict="值得看"))
+    calls = []
+    pipeline = Pipeline(hub=FakeHub())
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs["item"]["item_id"])
+        pipeline._running.add(watch.id)
+        return {"ai_delta": 2, "confidence": 0.7}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    result = asyncio.run(pipeline.adjudicate_idle())
+    assert calls == ["high"]
+    assert result.get("ok") == 1
+    assert result.get("deferred") >= 1
+    assert repo.score_get("high", watch.id)["llm"]["ai_delta"] == 2
+    assert not (repo.score_get("mid", watch.id) or {}).get("llm")
 
 
 def test_batch_adjudicate_no_candidates(fresh_db, monkeypatch):

@@ -295,11 +295,11 @@ DEFAULT_SETTINGS = {
     "wecom_url": "",
     "quiet_hours": "23:30-08:00",   # 静默时段，只收不发（日报除外）
     "llm_enabled": "1",
-    "llm_auto": "0",                # 0=纯手动（详情里单条复核），1=每轮自动复核头部候选
+    "llm_auto": "0",                # 0=纯手动（详情里单条复核），1=闲时自动复核头部候选
     "llm_base_url": "https://api.deepseek.com",
     "llm_model": "deepseek-flash",
     "llm_api_key": "",
-    "llm_top_n": "8",               # 每轮最多让 LLM 复核前 N 个
+    "llm_top_n": "8",               # 每次闲时最多让 LLM 复核前 N 个
     "llm_competitor_n": "6",        # prompt 里带几条同规格竞品（1-8）
     "llm_vision_enabled": "1",      # 是否把商品实拍图一起发给多模态模型
     "llm_max_images": "3",          # 每次最多带几张图（0-5）
@@ -320,7 +320,7 @@ DEFAULT_SETTINGS = {
     "contact_max_len": "500",       # 单条话术上限
     "seller_profile_pages": "2",    # AI 复核前补卖家在售/评价，最多翻几页
     "seller_profile_ttl_hours": "24",
-    "seller_profile_budget": "8",   # 每轮自动复核最多补几个卖家画像
+    "seller_profile_budget": "8",   # 每次闲时复核最多补几个卖家画像
     # --- 会话：监听默认开（只读），任何真实发送默认关 ---
     "chat_monitor_enabled": "1",    # 监听卖家回复的总开关（只读，默认开）
     "chat_monitor_interval_sec": "300",  # 监听周期（秒）

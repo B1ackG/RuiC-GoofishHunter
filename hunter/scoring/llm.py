@@ -4,8 +4,8 @@
 模型只评价格、成色、卖家和实拍图，给出 ai_delta；不另给 buy/watch/skip 结论。
 一手价折扣由服务端折进同一条加减分（见 scoring/retail.py）。
 
-打开「自动复核」后才会每轮挑头部候选批量跑。输出强制 JSON、字段强校验；
-没配 AI 时规则分照常工作。
+打开「自动复核」后，会在没有扫描、没有评分的闲时挑头部候选批量跑。
+输出强制 JSON、字段强校验；没配 AI 时规则分照常工作。
 """
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ import httpx
 
 from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo
 from hunter.scoring import retail, websearch
-from hunter.scoring.rules import AI_DELTA_MAX, clamp_ai_delta
+from hunter.scoring.rules import AI_DELTA_MAX, attribute_tokens, clamp_ai_delta
 
-# v6：AI 输出加减分并进总分，不再给独立 buy/watch/skip 结论。
-PROMPT_VERSION = "hunter-adj-6"
+# v8：规则属性只做初筛；AI 必须重判 attr_match，假命中/不匹配直接藏。
+PROMPT_VERSION = "hunter-adj-8"
 MIN_SCORE = 60
 MAX_TOKENS = 2600
 LLM_TIMEOUT = 75
@@ -36,7 +36,12 @@ COMPETITOR_DAYS = 30
 SYSTEM = """你是二手数码的老买家兼议价顾问。规则分已经算过价格偏离、成色标签、卖家画像、
 新鲜度和字面风险；你只补充规则看不到的部分：描述/实拍里的真实成色、价格是否真划算、
 卖家像不像个人、有没有一票否决的硬伤。
-不要复述规则分，也不要因为「刚上架」或「漏写了某个属性」加减分——漏写只是卖家懒，不是否决项。
+不要复述规则分，也不要因为「刚上架」加减分。
+规则对商品属性只做初筛（15.6 可能被当成 16 寸、2.5K 当成 2K），你必须按标题、描述、实拍图
+逐项重判【关注属性】：实际规格对不上或初筛假命中，attr_match 填 conflict；
+一项都对不上填 miss。这两种系统会直接从商品库拿掉，不要只靠扣几分。
+单纯漏写、看不出写了别的值，才填 absent（漏写不是否决项，不要为漏写加减分）。
+没填关注属性则 attr_match 填 ok。
 如果用户随消息附了商品实拍图，必须核对图片与文字是否一致（外观、接口、屏幕、拆修痕迹）；
 图片看不清或没有图就直说，不要编造型号、成色或瑕疵。
 先认机器再估价：从标题、描述和实拍图（包装盒、机身标识、设置页）确认品牌 + 系列 + 代数 + 存储配置，
@@ -49,17 +54,27 @@ SYSTEM = """你是二手数码的老买家兼议价顾问。规则分已经算�
 老机型折得深是正常折旧，新机型接近一手价才说明不划算。
 如果附了卖家回复，要判断对方是否正面回答了问题、有没有前后矛盾，并据此更新加减分。
 如果【本关注标准】不是「没有单独标准」，必须优先遵守其中的必须满足和一票否决。
-ai_delta 口径（整数，最终会被裁到 -20～+12）：
-- 正数：价格明显划算、成色好过标注、卖家像靠谱个人、实拍对得上；
-- 0：信息和规则分差不多，没有额外把握；
-- 负数：成色名不副实、价格不划算、卖家像商家、实拍有疑点；
-- hard=true：图里或描述确认进水/大修/有锁/非原装/货不对板，一票否决。
-信息不足时优先给 0 或小幅负数，不要为了凑分给大额正分。只输出 JSON，不要任何解释文字。"""
+ai_delta 是一条总分修正，必须和文字结论同量级：summary/risks/image_findings 已经写得很差，
+就不能只给 -4、-6。服务端会裁到 -20～+12。按最严重的一条定档，多条风险就取更负的一档：
+- +8～+12：成色好过标注、实拍清楚对得上、价格明显划算、卖家像靠谱个人；
+- +3～+7：有额外把握，但不是捡漏；
+- 0：和规则分差不多，没有新信息；
+- -3～-7：只有轻度疑点（图不全、成色略虚、卖家一般），文字里也只是「建议再确认」；
+- -8～-14：明显不该聊——成色名不副实、实拍对不上、卖家像商家、价格不划算、
+  标题/描述/图片参数互相打架（例如 1K vs 2K、尺寸对不上）；
+- -15～-20：多处风险叠加，或很可能货不对板/暗病，但还没钉死硬伤；
+- hard=true：图里或描述能确认进水/大修/有锁/非原装/货不对板。
+  参数自相矛盾且能判断不是同一台机器，也算货不对板。
+只有「图看不清、关键信息缺失、还没发现实锤」才能给 0 或 -3～-7。
+已经列出多条风险、成色对不上或参数打架时，禁止用小幅负数敷衍。
+不要为了凑分给大额正分。只输出 JSON，不要任何解释文字。"""
 
 USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
 {{
   "ai_delta": -20到12的整数,
   "hard": false,
+  "attr_match": "ok|absent|conflict|miss",
+  "attr_note": "哪一项对不上或假命中；没问题给空字符串",
   "confidence": 0.0-1.0,
   "product_model": "品牌+系列+代数+存储配置；认不出填 null",
   "product_model_confidence": 0.0-1.0,
@@ -105,6 +120,9 @@ USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
 
 【规则分】
 {score_block}
+
+【关注属性】
+{attr_block}
 
 【本关注标准】
 {criteria_block}
@@ -371,8 +389,22 @@ def _score_block(result: ScoreResult) -> str:
         parts.append("依据：" + "；".join(str(reason) for reason in reasons[:6]))
     if isinstance(flags, list) and flags:
         parts.append("标记：" + "、".join(str(flag) for flag in flags[:6]))
-    parts.append("规则分已含价格/成色标签/卖家/新鲜度/字面风险；你只补充描述和实拍里规则看不到的部分")
+    parts.append("规则分已含价格/成色标签/卖家/新鲜度/字面风险；属性只是初筛，你必须按实际规格重判 attr_match")
     return "\n".join(parts)
+
+
+def _attr_block(attributes: str, result: ScoreResult) -> str:
+    tokens = attribute_tokens(attributes)
+    if not tokens:
+        return "本关注没有填商品属性。attr_match 填 ok，attr_note 留空。"
+    rule_state = result.match_state or "ok"
+    return (
+        f"用户要的属性（逐项核对）：{' / '.join(tokens)}\n"
+        f"规则初筛 match_state={rule_state}。"
+        "15.6/16.1≈16 寸、2.5K≈2K 只是初筛容差，不是终判。"
+        "实际是 15.6 却关注 16 寸、标题 1K 描述 2K、图片规格对不上 → conflict；"
+        "一项都对不上 → miss；有命中只是漏写 → absent；确实是这台 → ok。"
+    )
 
 
 def _criteria_block(text: str) -> str:
@@ -444,6 +476,7 @@ def _render(
     track_block: str,
     heat_block: str,
     score_block: str,
+    attr_block: str,
     image_block: str,
     desc_block: str,
     reply_block: str,
@@ -470,6 +503,7 @@ def _render(
         track_block=track_block,
         heat_block=heat_block,
         score_block=score_block,
+        attr_block=attr_block,
         image_block=image_block,
         desc_block=desc_block,
         reply_block=reply_block,
@@ -493,6 +527,7 @@ def build_prompt(
     seller_reply: str = "",
     history: Optional[list[dict]] = None,
     criteria: str = "",
+    attributes: str = "",
 ) -> str:
     labels = detail.labels if detail else {}
     item = item or {}
@@ -521,6 +556,7 @@ def build_prompt(
         comp_n=min(len(competitors or []), max(0, competitor_limit)),
         heat_block=_heat_block(item),
         score_block=_score_block(result),
+        attr_block=_attr_block(attributes, result),
         image_block=_image_block(min(len(images or []), MAX_IMAGES)),
         reply_block=_reply_block(seller_reply, history),
         criteria_block=_criteria_block(criteria),
@@ -569,7 +605,8 @@ def parse_json(text: str) -> Optional[dict]:
 
 # --------------------------------------------------------------------------- 输出强校验
 _LIST_FIELDS = ("missing_info", "risks", "image_findings")
-_TEXT_FIELDS = ("condition", "ask_seller", "summary", "reply_analysis")
+_TEXT_FIELDS = ("condition", "ask_seller", "summary", "reply_analysis", "attr_note")
+_ATTR_MATCH_STATES = frozenset({"ok", "absent", "conflict", "miss"})
 _TRUE = {"1", "true", "yes", "y", "hard", "是", "真"}
 
 
@@ -615,6 +652,14 @@ def contribution(payload: Optional[dict], *, stale: bool = False) -> tuple[int, 
     return clamp_ai_delta(payload.get("ai_delta"), hard=hard), hard
 
 
+def attr_override(payload: Optional[dict], *, stale: bool = False) -> Optional[str]:
+    """AI 终判为 conflict/miss 时覆盖规则初筛；过期或失败不覆盖。"""
+    if stale or not payload or payload.get("error"):
+        return None
+    state = str(payload.get("attr_match") or "").strip().lower()
+    return state if state in ("conflict", "miss") else None
+
+
 def normalize_payload(parsed: dict, *, model: str,
                       price: Optional[float] = None) -> dict:
     """把模型的自由输出收敛成前端和决策层能直接用的结构。"""
@@ -623,6 +668,8 @@ def normalize_payload(parsed: dict, *, model: str,
     payload.pop("invalid_verdict", None)
     payload["confidence"] = _clamp(payload.get("confidence"), 0.0, 1.0) or 0.0
     payload["hard"] = _as_bool(payload.get("hard"))
+    attr_match = str(payload.get("attr_match") or "").strip().lower()
+    payload["attr_match"] = attr_match if attr_match in _ATTR_MATCH_STATES else "ok"
     raw_delta = payload.get("ai_delta")
     if raw_delta is None and payload.get("ai_score") is not None:
         # 旧模型偶发仍给 0-100 分：映射成加减分，避免整次复核作废
@@ -682,6 +729,7 @@ async def adjudicate(
     seller_reply: str = "",
     history: Optional[list[dict]] = None,
     criteria: str = "",
+    attributes: str = "",
 ) -> Optional[dict[str, Any]]:
     if not enabled(settings):
         return None
@@ -697,6 +745,7 @@ async def adjudicate(
             item=item, track=track, competitors=competitors,
             competitor_limit=max(1, min(int(settings.get("llm_competitor_n") or MAX_COMPETITORS), 8)),
             images=images, seller_reply=seller_reply, history=history, criteria=criteria,
+            attributes=attributes,
         )
         sent_images = min(len(images or []), MAX_IMAGES)
         body = build_request(model, prompt, base_url, images=images)

@@ -4,6 +4,7 @@ import asyncio
 import pytest
 
 from hunter import messaging, repo
+from hunter.goofish.errors import LoginRequired
 from hunter.models import ItemCard, MarketStats, ScoreResult, Watch
 from hunter.pipeline import Pipeline
 
@@ -102,6 +103,29 @@ async def test_greeting_template_and_no_key(fresh_db):
         item={"title": "x"}, settings={"chat_greeting_template": "你好，这台还在吗？"}
     )
     assert text == "你好，这台还在吗？"
+
+
+async def test_monitor_login_required_marks_expired(fresh_db):
+    repo.account_ensure("default")
+
+    class ExpiredHub(FakeMonitorHub):
+        async def read_im_inbox(self, account):
+            raise LoginRequired("会话列表页被跳转到登录，登录态已失效")
+
+    result = await Pipeline(hub=ExpiredHub()).monitor_replies()
+    assert result["skipped"] is True and result["reason"] == "login"
+    account = repo.account_get_by_name("default")
+    assert account and account["status"] == "expired"
+
+
+async def test_monitor_clears_expired_after_successful_inbox(fresh_db):
+    repo.account_ensure("default")
+    account = repo.account_get_by_name("default")
+    repo.account_set_status(account["id"], "expired", "会话列表页被跳转到登录")
+    hub = FakeMonitorHub(inbox=[])
+    result = await Pipeline(hub=hub).monitor_replies()
+    assert result.get("skipped") is not True
+    assert repo.account_get_by_name("default")["status"] == "ok"
 
 
 async def test_monitor_baseline_then_new_and_dedup(fresh_db):

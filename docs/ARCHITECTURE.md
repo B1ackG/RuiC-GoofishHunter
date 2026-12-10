@@ -20,9 +20,11 @@ flowchart LR
     F --> G[市场基准<br/>scoring/market.py]
     G --> H[规则打分<br/>scoring/rules.py]
     H --> I{分数过线?}
-    I -- 是 --> J[AI 复核<br/>scoring/llm.py]
-    J --> K[通知<br/>notify.py]
+    I -- 是 --> K[通知<br/>notify.py]
     I -- 否 --> L[(scores 表)]
+    A --> J[闲时 AI 复核<br/>scoring/llm.py]
+    J --> L
+    J --> K
     K --> M[ntfy / Bark / TG / 企微 / Webhook]
     F --> N[Web API<br/>web/app.py]
     L --> N
@@ -46,7 +48,7 @@ flowchart LR
 5. 需要重算的商品（新上/降价/从未评分）才抓详情；已有评分的用缓存按新中位价重算规则分，不抓详情。
 6. 市场基准：近 30 天该关注下、**标题命中关键词**的在售最新价，按**存储容量**分桶，取中位数/四分位并去极端值。
 7. 规则打分 → 写 `scores` → 合成分过线且「该商品该价格没推过」才通知。规格写错或属性全未命中仍写库，但不进商品库。
-8. 分数 ≥60 的前 N 条交给 AI 复核（可选）。复核前可补该卖家在售/评价，并把该关注的 `ai_criteria` 写进 prompt；`ai_delta` 写回 `scores.llm_json` 并立刻重算合成分。
+8. 打开自动复核后，调度器在没有扫描、没有评分的闲时，只挑目前在跑的关注下分数 ≥60 的前 N 条交给 AI。暂停的关注不复核。复核前可补该卖家在售/评价；扫描一旦开始，未做完的让路。`ai_delta` 写回 `scores.llm_json` 并立刻重算合成分，过线且没推过的会补发通知。
 9. `runs` 记录本轮 found/new/scored/alerted 与错误；`logbus` 同时推 SSE 给界面。
 
 ## 4. 打分公式
@@ -140,7 +142,7 @@ AI 没给出一手价时，默认用 DeepSeek 官方搜索补一次公开报价�
 | 详情并发 | 3 | `HUNTER_DETAIL_CONCURRENCY` |
 | 同时运行的关注 | 2 | `Scheduler(max_parallel=2)` |
 | 卖家主页抓取 | 每轮最多 10 个 | 扫描时只补信用文案，不阻塞主流程 |
-| 卖家画像（在售+评价） | 每轮最多 8 个、各 2 页 | 只给过线后的 AI 复核补，失败当没有 |
+| 卖家画像（在售+评价） | 每次闲时最多 8 个、各 2 页 | 只给过线后的 AI 复核补，失败当没有 |
 | 详情缓存 | 6 小时 | 价格变化会绕过缓存 |
 | 风控命中 | 立即停止该关注 + 标记账号 | 不重试、不换号硬刚 |
 
@@ -165,7 +167,7 @@ hunter/
   db.py            schema + 迁移 + 连接
   repo.py          所有 SQL
   pipeline.py      一次扫描的编排 + 会话监听 / 自动发送
-  scheduler.py     asyncio 调度（扫描 / 监听 / 自动发送）
+  scheduler.py     asyncio 调度（扫描 / 监听 / 自动发送 / 闲时复核）
   messaging.py     AI 开场白与回复建议（只生成，不发送）
   notify.py        渠道 + 去重 + 静默时段
   login.py         扫码登录 / 登录态导入

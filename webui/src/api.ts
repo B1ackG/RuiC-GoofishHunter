@@ -131,6 +131,8 @@ export interface LlmResult {
   ai_delta?: number | null
   ai_delta_base?: number | null
   hard?: boolean
+  attr_match?: 'ok' | 'absent' | 'conflict' | 'miss' | string
+  attr_note?: string
   ai_score?: number | null
   /** 一手折扣修正前的模型原始加减分 */
   ai_score_base?: number | null

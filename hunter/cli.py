@@ -101,6 +101,9 @@ def cmd_run(args) -> int:
                     continue
                 result = await pipeline.run_watch(watch.id, trigger="cli")
                 print(json.dumps(result, ensure_ascii=False))
+            idle = await pipeline.adjudicate_idle()
+            if not idle.get("skipped"):
+                print(json.dumps(idle, ensure_ascii=False))
         finally:
             await pipeline.hub.close()
         return 0

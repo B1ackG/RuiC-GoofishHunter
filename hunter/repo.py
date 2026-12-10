@@ -1392,6 +1392,45 @@ def scores_pending_llm(watch_id: int, min_score: int = 60, limit: int = 8) -> li
     return [_decode_item(row) for row in rows]
 
 
+def scores_pending_llm_all(
+    min_score: int = 60,
+    limit: int = 8,
+    watch_ids: Optional[list[int]] = None,
+) -> list[dict]:
+    """在跑（已启用）且开了 AI 的关注里，闲时要复核的头部候选。过期优先，再按分数。
+
+    `watch_ids` 为空列表表示一个在跑的关注都没有，直接不挑。
+    传入具体 id 时只在这些关注里挑，暂停的关注不会进候选。
+    """
+    if watch_ids is not None and not watch_ids:
+        return []
+    sql = """
+        SELECT sc.item_id, sc.watch_id, sc.score, sc.verdict, sc.market_median, sc.market_p25,
+               sc.market_p75, sc.market_min, sc.market_max, sc.market_basis, sc.market_count,
+               sc.discount_pct, sc.spec_key, sc.match_state, sc.breakdown_json, sc.flags_json,
+               sc.reasons_json, sc.llm_json, sc.llm_verdict, sc.llm_stale,
+               sc.llm_error, sc.llm_at
+        FROM scores sc
+        JOIN items i ON i.item_id = sc.item_id
+        JOIN watches w ON w.id = sc.watch_id
+        WHERE i.sold_at IS NULL
+          AND w.enabled = 1
+          AND w.use_llm = 1
+          AND sc.score >= ?
+          AND COALESCE(sc.match_state, 'ok') NOT IN ('conflict', 'miss')
+          AND (json_extract(sc.llm_json, '$.ai_delta') IS NULL OR sc.llm_stale = 1)
+    """
+    params: list[Any] = [min_score]
+    if watch_ids:
+        sql += f" AND sc.watch_id IN ({','.join('?' * len(watch_ids))})"
+        params.extend(int(wid) for wid in watch_ids)
+    sql += " ORDER BY sc.llm_stale DESC, sc.score DESC LIMIT ?"
+    params.append(limit)
+    with db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_decode_item(row) for row in rows]
+
+
 # --------------------------------------------------------------------------- 卖家
 def _crossed(old: Any, new: Any, threshold: float) -> bool:
     """是否跨过某个阈值（比如「像商家」的在售件数分界）。"""

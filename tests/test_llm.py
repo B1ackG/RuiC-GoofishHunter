@@ -159,7 +159,7 @@ def _full_prompt(**overrides):
 def test_prompt_contains_all_sections_and_deep_fields():
     prompt = _full_prompt()
     for section in ("【商品】", "【卖家】", "【市场口径】", "【同规格竞品】", "【价格轨迹】",
-                    "【热度】", "【规则分】", "【描述】"):
+                    "【热度】", "【规则分】", "【关注属性】", "【描述】"):
         assert section in prompt
     assert "好评率 99%" in prompt and "88 条评价" in prompt and "已售 30 件" in prompt
     assert "¥2,400" in prompt and "同款 512G" in prompt
@@ -195,8 +195,12 @@ def test_prompt_budget_trims_competitors_before_desc():
     assert "（竞品过多，已省略）" in prompt
 
 
-def test_prompt_version_is_v6():
-    assert llm.PROMPT_VERSION == "hunter-adj-6"
+def test_prompt_version_is_v8():
+    assert llm.PROMPT_VERSION == "hunter-adj-8"
+    assert "按最严重的一条定档" in llm.SYSTEM
+    assert "禁止用小幅负数敷衍" in llm.SYSTEM
+    assert "attr_match" in llm.SYSTEM
+    assert "假命中" in llm.SYSTEM
 
 
 def test_prompt_asks_for_model_and_retail_price():
@@ -205,6 +209,7 @@ def test_prompt_asks_for_model_and_retail_price():
     assert "product_model" in prompt and "retail_price" in prompt
     assert "retail_confidence" in prompt
     assert "ai_delta" in prompt
+    assert "attr_match" in prompt
     assert "原价（卖家填，不可信）" in prompt
     assert "数字字段就不能是 null" in prompt
 
@@ -396,6 +401,27 @@ def test_normalize_clamps_confidence_and_ai_delta():
 
     low = llm.normalize_payload({"ai_delta": -99, "confidence": -3}, model="m")
     assert low["confidence"] == 0.0 and low["ai_delta"] == -20
+
+
+def test_normalize_attr_match_and_override():
+    payload = llm.normalize_payload(
+        {"ai_delta": -12, "attr_match": "conflict", "attr_note": "15.6 不是 16 寸"},
+        model="m",
+    )
+    assert payload["attr_match"] == "conflict"
+    assert payload["attr_note"] == "15.6 不是 16 寸"
+    assert llm.attr_override(payload) == "conflict"
+
+    junk = llm.normalize_payload({"ai_delta": 0, "attr_match": "maybe"}, model="m")
+    assert junk["attr_match"] == "ok"
+    assert llm.attr_override(junk) is None
+    assert llm.attr_override(payload, stale=True) is None
+
+
+def test_prompt_lists_watch_attributes():
+    prompt = _full_prompt(attributes="16寸 2k 144hz")
+    assert "16寸" in prompt and "2k" in prompt
+    assert "只是初筛容差" in prompt
 
 
 def test_normalize_rejects_missing_ai_delta():

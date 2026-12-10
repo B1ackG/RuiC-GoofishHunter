@@ -29,6 +29,7 @@ from hunter.goofish.errors import (
     SessionStale,
     TokenExpired,
 )
+from hunter.logbus import BUS
 
 HOME = "https://www.goofish.com/"
 SEARCH_PAGE = "https://www.goofish.com/search?q={keyword}"
@@ -164,6 +165,16 @@ CHAT_RISK_MARKERS = (
     "操作过于频繁", "当前环境异常", "系统繁忙", "被挤爆",
 )
 CHAT_LOGIN_MARKERS = ("扫码登录", "请登录", "登录后查看", "手机号登录")
+
+
+def _is_login_url(url: str) -> bool:
+    text = (url or "").lower()
+    return (
+        "passport" in text
+        or "/login" in text
+        or "login.goofish." in text
+        or "login.taobao." in text
+    )
 CHAT_CAPTCHA_SELECTORS = (
     "#nc_1_wrapper",
     ".nc-container",
@@ -378,6 +389,8 @@ class BrowserHub:
         self._modes: dict[str, tuple[bool, bool]] = {}
         # 最近一次私信实际用的页面形态（mobile | desktop），用于审计
         self._chat_mode: dict[str, str] = {}
+        # 自动重建浏览器的时间，避免一轮监听里每个会话都重启
+        self._last_revive: dict[str, float] = {}
 
     def session_lock(self, account: str) -> asyncio.Lock:
         return self._session_locks.setdefault(account, asyncio.Lock())
@@ -609,6 +622,35 @@ class BrowserHub:
                 pass
         self._release_profile_lock(account)
         print(f"[session] 已重建 {account} 的浏览器会话")
+
+    async def revive_session(self, account: str) -> dict:
+        """cookie 还在但页面跳登录时，自动做一遍「打开登录窗口」里不需要扫码的那部分。
+
+        实测：点设置里的「打开登录窗口」即使不扫码也能恢复，是因为这一步会关掉卡死的
+        无头上下文、用桌面形态重新拉起浏览器并回首页。登录态并没过期。
+        """
+        last = self._last_revive.get(account, 0.0)
+        if time.monotonic() - last < 20 and self.window_alive(account):
+            return await self.login_state(account)
+        self._last_revive[account] = time.monotonic()
+        BUS.emit("info", f"会话页跳到登录，正在重建浏览器（{account}）…", account=account)
+        await self.restart(account)
+        await self.context(account, headless=False, minimized=True, mobile=False)
+        try:
+            await self.goto_home(account)
+        except Exception as exc:  # noqa: BLE001
+            return {"logged_in": False, "detail": f"重建后打开首页失败：{exc}"}
+        state = await self.login_state(account)
+        if state.get("logged_in"):
+            try:
+                await self.save_state(account)
+            except Exception:  # noqa: BLE001
+                pass
+            await self.minimize(account)
+            BUS.emit("ok", f"浏览器已重建，登录态仍有效（{account}）", account=account)
+            return state
+        BUS.emit("warn", f"重建后仍未登录（{account}），需要重新扫码", account=account)
+        return state
 
     def _context_alive(self, ctx: Any) -> bool:
         if ctx is None:
@@ -1158,6 +1200,84 @@ class BrowserHub:
                 await self.restart(account)
 
     # ------------------------------------------------------------------ 会话监听（只读）
+    async def _settle_im_page(self, page, linger: tuple[float, float]) -> None:
+        await asyncio.sleep(random.uniform(*linger))
+        if not _is_login_url(page.url):
+            return
+        # SSO 有时会先落到登录再跳回来，多等几秒再判定失效
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and _is_login_url(page.url):
+            await asyncio.sleep(0.6)
+
+    async def _goto_im(self, account: str, url: str, linger: tuple[float, float]):
+        ctx = await self.context(account)
+        page = await ctx.new_page()
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            await self._settle_im_page(page, linger)
+            return page
+        except Exception:
+            try:
+                await page.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+    async def _close_page(self, page) -> None:
+        if page is None:
+            return
+        try:
+            await page.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _open_im_page(
+        self,
+        account: str,
+        url: str,
+        linger: tuple[float, float],
+        *,
+        login_message: str = "会话页被跳转到登录，登录态已失效",
+    ):
+        """打开 IM 页。被踢到登录时自动重建浏览器，避免把仍有效的登录态误判成过期。"""
+        page = await self._goto_im(account, url, linger)
+        login_exc: Optional[LoginRequired] = None
+        if _is_login_url(page.url):
+            login_exc = LoginRequired(login_message)
+        else:
+            try:
+                await self._detect_chat_wall(account, page)
+            except LoginRequired as exc:
+                login_exc = exc
+            except Exception:
+                await self._close_page(page)
+                raise
+        if login_exc is None:
+            return page
+
+        await self._close_page(page)
+        state = await self.revive_session(account)
+        if not state.get("logged_in"):
+            raise LoginRequired(state.get("detail") or str(login_exc))
+        page = await self._goto_im(account, url, linger)
+        try:
+            if _is_login_url(page.url):
+                raise LoginRequired(login_message)
+            await self._detect_chat_wall(account, page)
+            return page
+        except Exception:
+            await self._close_page(page)
+            raise
+
+    async def _ensure_im_login(self, account: str) -> None:
+        state = await self.login_state(account)
+        if state.get("logged_in"):
+            return
+        await self.goto_home(account)
+        state = await self.login_state(account)
+        if not state.get("logged_in"):
+            raise LoginRequired(state.get("detail") or "登录态已失效")
+
     async def read_im_inbox(self, account: str) -> list[dict]:
         """打开会话列表页并抓取会话概览。只读：只导航、只 evaluate，绝不点击发送。
 
@@ -1167,21 +1287,13 @@ class BrowserHub:
         remaining = self.cooldown_remaining(account)
         if remaining > 0:
             raise RiskControl(f"风控冷却中，还需约 {int(remaining // 60) + 1} 分钟")
-        state = await self.login_state(account)
-        if not state.get("logged_in"):
-            await self.goto_home(account)
-            state = await self.login_state(account)
-            if not state.get("logged_in"):
-                raise LoginRequired(state.get("detail") or "登录态已失效")
+        await self._ensure_im_login(account)
 
-        ctx = await self.context(account)
-        page = await ctx.new_page()
+        page = await self._open_im_page(
+            account, IM_INBOX_URL, (2.0, 3.5),
+            login_message="会话列表页被跳转到登录，登录态已失效",
+        )
         try:
-            await page.goto(IM_INBOX_URL, wait_until="domcontentloaded", timeout=45_000)
-            await asyncio.sleep(random.uniform(2.0, 3.5))
-            if "passport" in page.url or "/login" in page.url:
-                raise LoginRequired("会话列表页被跳转到登录，登录态已失效")
-            await self._detect_chat_wall(account, page)
             raw = await page.evaluate(JS_EXTRACT_IM_LIST)
             if not raw:
                 return []
@@ -1191,31 +1303,20 @@ class BrowserHub:
                 return []
             return data if isinstance(data, list) else []
         finally:
-            try:
-                await page.close()
-            except Exception:  # noqa: BLE001
-                pass
+            await self._close_page(page)
 
     async def read_im_conversation(self, account: str, item_id: str, seller_id: str) -> list[dict]:
         """打开某个会话页并抓取消息气泡。只读，不填字不发送。
 
         返回 [{direction: seller|me, text}]，最多 80 条。
         """
-        state = await self.login_state(account)
-        if not state.get("logged_in"):
-            await self.goto_home(account)
-            state = await self.login_state(account)
-            if not state.get("logged_in"):
-                raise LoginRequired(state.get("detail") or "登录态已失效")
-        ctx = await self.context(account)
-        page = await ctx.new_page()
+        await self._ensure_im_login(account)
         url = CHAT_URL.format(item_id=item_id, seller_id=seller_id)
+        page = await self._open_im_page(
+            account, url, (1.5, 2.8),
+            login_message="会话页被跳转到登录，登录态已失效",
+        )
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
-            await asyncio.sleep(random.uniform(1.5, 2.8))
-            if "passport" in page.url or "/login" in page.url:
-                raise LoginRequired("会话页被跳转到登录，登录态已失效")
-            await self._detect_chat_wall(account, page)
             raw = await page.evaluate(JS_EXTRACT_IM_MESSAGES)
             if not raw:
                 return []
@@ -1225,10 +1326,7 @@ class BrowserHub:
                 return []
             return data if isinstance(data, list) else []
         finally:
-            try:
-                await page.close()
-            except Exception:  # noqa: BLE001
-                pass
+            await self._close_page(page)
 
     async def save_state(self, account: str) -> Path:
         ctx = await self.context(account)

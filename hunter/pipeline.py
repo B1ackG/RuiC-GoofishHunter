@@ -3,7 +3,7 @@
 设计要点：
 1. 不再每个商品开一个详情页 —— 全部走页面内 mtop 调用；
 2. 商品按 item_id 全局去重，同一个商品被多个关注命中只抓一次详情；
-3. 先算分再决定要不要问 AI，AI 只处理头部候选；
+3. 先算分再决定要不要问 AI；自动复核放到闲时（没有扫描/评分时）跑头部候选；
 4. 任何一步失败都写进 runs，页面上能看见卡在哪。
 """
 from __future__ import annotations
@@ -57,6 +57,7 @@ class Pipeline:
         self._sending: set[str] = set()
         self._monitoring = False          # 会话监听循环守卫
         self._auto_sending = False        # 自动发送循环守卫
+        self._llm_idling = False          # 闲时自动复核守卫
 
     # ------------------------------------------------------------------ 入口
     async def run_watch(self, watch_id: int, trigger: str = "manual") -> dict:
@@ -114,7 +115,6 @@ class Pipeline:
                 checked, gone = await self._sweep_status(api, watch, cards, settings)
                 stats["status_checked"] = checked
                 stats["gone"] = gone
-                await self._adjudicate_all(watch, scored, settings)
                 alerts = await self._notify(watch, scored)
                 stats["alerted"] = len(alerts)
 
@@ -229,6 +229,10 @@ class Pipeline:
 
     def is_sweeping(self) -> bool:
         return bool(self._sweeping)
+
+    def is_idle(self) -> bool:
+        """没有扫描、没有评分/在售复核时才算闲；闲时才跑自动 AI 复核。"""
+        return not self._running and not self._sweeping
 
     async def _collect(self, api: GoofishAPI, watch: Watch) -> list:
         query = SearchQuery(
@@ -490,6 +494,9 @@ class Pipeline:
             spec=spec,
             ai_delta=ai_delta,
             ai_hard=ai_hard,
+            ai_match=llm.attr_override(
+                (existing or {}).get("llm"), stale=bool((existing or {}).get("llm_stale")),
+            ),
         )
         repo.score_upsert(card.item_id, watch.id, result)
         if allow_network:
@@ -587,15 +594,26 @@ class Pipeline:
             if used >= budget:
                 return seller
         account = self._account_for(watch) if watch else self._default_account()
+        lock = self.hub.session_lock(account)
+        acquired = False
         try:
-            await self.hub.ensure_login(account)
-            api = GoofishAPI(self.hub, account)
-            if not hasattr(api, "seller_profile"):
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=3)
+                acquired = True
+            except asyncio.TimeoutError:
                 return seller
-            pages = max(1, min(int(settings.get("seller_profile_pages") or 2), 3))
-            profile = await api.seller_profile(seller.seller_id, pages=pages)
-        except Exception:  # noqa: BLE001 - 画像失败不能挡复核
-            return seller
+            try:
+                await self.hub.ensure_login(account)
+                api = GoofishAPI(self.hub, account)
+                if not hasattr(api, "seller_profile"):
+                    return seller
+                pages = max(1, min(int(settings.get("seller_profile_pages") or 2), 3))
+                profile = await api.seller_profile(seller.seller_id, pages=pages)
+            except Exception:  # noqa: BLE001 - 画像失败不能挡复核
+                return seller
+        finally:
+            if acquired:
+                lock.release()
         if not force:
             self._account_profiles_fetched[watch_id] = (
                 self._account_profiles_fetched.get(watch_id, 0) + 1
@@ -628,6 +646,7 @@ class Pipeline:
             result=result,
             settings=settings,
             criteria=(watch.ai_criteria if watch else "") or "",
+            attributes=(watch.keyword if watch else "") or "",
             **extras,
         )
         return await self._web_price_fallback(payload, item, settings)
@@ -661,6 +680,7 @@ class Pipeline:
             spec=spec,
             ai_delta=delta,
             ai_hard=hard,
+            ai_match=llm.attr_override(payload),
         )
         repo.score_upsert(item_id, watch.id, result)
         entry["result"] = result
@@ -977,59 +997,89 @@ class Pipeline:
             await send(title, body, settings)
         return sent
 
-    async def _adjudicate_all(self, watch: Watch, scored: list[dict], settings: dict) -> None:
-        if not watch.id or not watch.use_llm:
-            return
-        if not llm.enabled(settings):
-            return
-        # 纯手动模式（默认）：不自动花钱，等用户在详情里点「让 AI 复核」
-        if settings.get("llm_auto", "0") != "1":
-            return
-        limit = max(0, int(settings.get("llm_top_n") or 8))
+    async def adjudicate_idle(self) -> dict:
+        """闲时自动复核：没有扫描、没有评分时才跑头部候选。
+
+        只复核目前在跑（已启用且开了 AI）的关注下的商品；暂停的关注不花钱。
+        一条一条做，做完一条再看一眼是不是闲着；扫描一旦开始，剩下的让路。
+        卖家画像才碰浏览器，LLM 请求本身不占会话锁。
+        """
+        init_db()
+        if not self.is_idle():
+            return {"skipped": True, "reason": "busy"}
+        if self._llm_idling:
+            return {"skipped": True, "reason": "running"}
+        settings = repo.settings_all()
+        if settings.get("llm_auto", "0") != "1" or not llm.enabled(settings):
+            return {"skipped": True, "reason": "disabled"}
+        try:
+            limit = max(0, int(settings.get("llm_top_n") or 8))
+        except (TypeError, ValueError):
+            limit = 8
         if limit <= 0:
-            return
-        pending = repo.scores_pending_llm(watch.id, min_score=llm.MIN_SCORE, limit=limit)
+            return {"skipped": True, "reason": "disabled"}
+        active_ids = [
+            int(watch.id) for watch in repo.watch_list()
+            if watch.id and watch.enabled and watch.use_llm
+        ]
+        if not active_ids:
+            return {"skipped": True, "reason": "empty"}
+        pending = repo.scores_pending_llm_all(
+            min_score=llm.MIN_SCORE, limit=limit, watch_ids=active_ids,
+        )
         if not pending:
-            return
+            return {"skipped": True, "reason": "empty"}
 
-        memory = {entry["item"]["item_id"]: entry for entry in scored if entry.get("item")}
-        candidates: list[dict] = []
-        for row in pending:
-            entry = memory.get(row["item_id"]) or self._entry_from_score(row)
-            if entry:
-                candidates.append(entry)
-        if not candidates:
-            return
-        BUS.emit("info", f"AI 复核 {len(candidates)} 条候选", watch=watch.name)
-
-        semaphore = asyncio.Semaphore(3)
-
-        async def run(entry):
-            async with semaphore:
-                payload = await self._llm_call(entry, watch, settings, force_profile=False)
-                item_id = entry["item"]["item_id"]
-                if payload:
-                    self._commit_llm(item_id, watch, entry, payload)
-                    if item_id in memory:
-                        memory[item_id]["score"] = entry["score"]
-                return payload
-
-        outcomes = await asyncio.gather(*(run(entry) for entry in candidates), return_exceptions=True)
-        ok = fail = 0
-        for outcome, entry in zip(outcomes, candidates):
-            item_id = entry["item"].get("item_id", "")
-            if isinstance(outcome, Exception):
-                fail += 1
-                BUS.emit("warn", f"AI 复核异常 {item_id}：{outcome}", watch=watch.name, item=item_id)
-                continue
-            if outcome and not outcome.get("error"):
-                ok += 1
-            else:
-                fail += 1
-                err = (outcome or {}).get("error") or "无返回"
-                BUS.emit("warn", f"AI 复核失败 {item_id}：{err[:160]}", watch=watch.name, item=item_id)
-        if fail:
-            BUS.emit("info", f"AI 复核完成 {ok}/{len(candidates)}，失败 {fail} 条下一轮会重试", watch=watch.name)
+        self._llm_idling = True
+        self._account_profiles_fetched.clear()
+        ok = fail = deferred = 0
+        BUS.emit("info", f"闲时 AI 复核 {len(pending)} 条候选（仅在跑关注）")
+        try:
+            for row in pending:
+                if not self.is_idle():
+                    deferred = len(pending) - ok - fail
+                    BUS.emit("info", f"扫描/评分开始，闲时复核让路（已完成 {ok + fail} 条）")
+                    break
+                item_id = row.get("item_id") or ""
+                if not item_id or item_id in self._adjudicating:
+                    continue
+                watch = repo.watch_get(int(row["watch_id"])) if row.get("watch_id") else None
+                entry = self._entry_from_score(row)
+                # 中途暂停的关注立刻跳过，只复核目前仍在跑的
+                if watch is None or not watch.enabled or not watch.use_llm or entry is None:
+                    continue
+                self._adjudicating.add(item_id)
+                try:
+                    payload = await self._llm_call(
+                        entry, watch, settings, force_profile=False,
+                    )
+                    if payload:
+                        self._commit_llm(item_id, watch, entry, payload)
+                    if payload and not payload.get("error") and payload.get("ai_delta") is not None:
+                        ok += 1
+                        await self._notify(watch, [entry])
+                    else:
+                        fail += 1
+                        err = (payload or {}).get("error") or "无返回"
+                        BUS.emit("warn", f"闲时 AI 复核失败 {item_id}：{err[:160]}",
+                                 item=item_id, watch=watch.name)
+                except Exception as exc:  # noqa: BLE001 - 单条失败不拖垮整批
+                    fail += 1
+                    BUS.emit("warn", f"闲时 AI 复核异常 {item_id}：{exc}",
+                             item=item_id, watch=watch.name)
+                finally:
+                    self._adjudicating.discard(item_id)
+        finally:
+            self._llm_idling = False
+        if ok or fail:
+            tail = f"，失败 {fail} 条稍后重试" if fail else ""
+            extra = f"，{deferred} 条让路给扫描" if deferred else ""
+            BUS.emit(
+                "ok" if not fail else "info",
+                f"闲时 AI 复核完成 {ok}/{len(pending)}{tail}{extra}",
+                items_changed=ok > 0,
+            )
+        return {"ok": ok, "fail": fail, "deferred": deferred, "queued": len(pending)}
 
     async def adjudicate_item(self, item_id: str, watch_id: Optional[int] = None) -> dict:
         """手动让 AI 复核单条：只花这一次的钱，不碰其它候选。"""
@@ -1389,6 +1439,10 @@ class Pipeline:
                 BUS.emit("warn", f"监听会话列表失败：{exc}", contact=True)
                 stats["failed"] += 1
                 inbox = []
+            else:
+                row = repo.account_get_by_name(account)
+                if row and row.get("status") in {"expired", "login"}:
+                    repo.account_set_status(row["id"], "ok")
             stats["inbox"] = len(inbox)
             if not baseline_done:
                 repo.settings_set({"chat_monitor_baseline_v1": "1"})

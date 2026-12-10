@@ -483,6 +483,35 @@ def test_partial_absent_is_not_hidden():
     assert not any("全未命中" in flag or "规格冲突" in flag for flag in result.flags)
 
 
+def test_size_tolerance_is_coarse_screen_only():
+    # 初筛把 15.6 当成 16 寸，避免还没复核就藏起来
+    coarse = match_attributes("15.6寸 2K 144Hz 便携屏", "16寸 2k 144hz")
+    assert coarse.states["16寸"] == "hit"
+    assert coarse.state == "ok"
+
+    result = score_item(
+        title="15.6寸 2K 144Hz 便携屏", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+        ai_match="conflict",
+    )
+    assert result.match_state == "conflict"
+    assert result.breakdown["价格"] == 0
+    assert result.breakdown["匹配"] == -30
+    assert "AI 确认属性不符" in result.flags
+    assert result.score <= 45
+
+
+def test_ai_miss_hides_false_hits():
+    result = score_item(
+        title="15.6寸 1080P 60hz 便携屏", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+        ai_match="miss",
+    )
+    assert result.match_state == "miss"
+    assert result.breakdown["匹配"] == -30
+    assert "AI 确认属性不符" in result.flags
+
+
 def test_ai_delta_merges_into_score_and_hard_caps():
     base = score_item(
         title="vivo X200 Pro 16+512", price=2400, market=_market(),

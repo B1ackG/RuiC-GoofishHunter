@@ -182,7 +182,8 @@ _LOWRES_RE = re.compile(r"1080p|1920\s*[*x×]\s*1080|1k(?![a-z])")
 _RAM_ROM_RE = re.compile(r"(\d{1,3})\s*g?\s*\+\s*(\d{2,4})\s*[gt]?(?![a-z0-9])")
 _STORE_RE = re.compile(r"(\d{2,4})\s*(?:gb|tb|g|t)(?![a-z0-9])")
 
-# 同档容差：15.6 / 16.1 的面板常按 16 寸卖，2.5K 也常被标成 2K
+# 初筛容差：15.6 / 16.1 常按 16 寸卖，2.5K 常标成 2K。只决定进不进复核队列，
+# 不算最终判定；AI 复核必须按实际规格重判，假命中直接按 conflict 处理。
 SIZE_TOLERANCE = 0.6
 RESOLUTION_TOLERANCE = 0.5
 
@@ -332,6 +333,28 @@ def match_attributes(title: str, attributes: str, desc: str = "",
             state = "hit"
         states[token] = state or "absent"
     return AttributeMatch(states)
+
+
+def apply_ai_match(match: AttributeMatch, ai_match: Optional[str]) -> AttributeMatch:
+    """把 AI 对属性的终判盖到初筛结果上。conflict / miss 直接按不匹配处理。
+
+    没填属性的关注不覆盖。absent / ok 仍走规则分（漏写只扣分）。
+    """
+    state = (ai_match or "").strip().lower()
+    if state not in MATCH_HIDE_STATES or not match.states:
+        return match
+    states = dict(match.states)
+    if state == "conflict":
+        if not any(value == "conflict" for value in states.values()):
+            for token, value in states.items():
+                if value == "hit":
+                    states[token] = "conflict"
+                    break
+            else:
+                first = next(iter(states))
+                states[first] = "conflict"
+        return AttributeMatch(states)
+    return AttributeMatch({token: "absent" for token in states})
 
 
 def attribute_missing(title: str, attributes: str, desc: str = "",
@@ -556,14 +579,15 @@ def score_item(
     spec: str = "",
     ai_delta: int = 0,
     ai_hard: bool = False,
+    ai_match: Optional[str] = None,
 ) -> ScoreResult:
     labels = labels or {}
     reasons: list[str] = []
     flags: list[str] = []
     breakdown: dict[str, float] = {}
 
-    # 属性匹配先算：它决定价格分能不能用（不是同一台机器，行情基准就不适用）
-    match = match_attributes(title, keyword, desc, labels)
+    # 属性匹配先算：规则只做初筛；AI 复核给出 conflict/miss 时覆盖终判。
+    match = apply_ai_match(match_attributes(title, keyword, desc, labels), ai_match)
 
     # 1) 价格偏离（权重最大）
     discount = market.discount_pct(price)
@@ -700,10 +724,16 @@ def score_item(
         breakdown["匹配"] = MATCH_WRONG
         flags.append("规格冲突：" + "、".join(match.conflict[:3]))
         reasons.append("商品属性写了别的值：" + "、".join(match.conflict[:4]))
+        if (ai_match or "").strip().lower() == "conflict":
+            flags.append("AI 确认属性不符")
+            reasons.append("AI 复核认定规格与关注属性不符（含假命中）")
     elif match.hide:
         breakdown["匹配"] = MATCH_WRONG
         flags.append("属性全未命中：" + "、".join(match.absent[:3]))
         reasons.append("关注属性一项都没命中：" + "、".join(match.absent[:4]))
+        if (ai_match or "").strip().lower() == "miss":
+            flags.append("AI 确认属性不符")
+            reasons.append("AI 复核认定关注属性一项都对不上")
     elif match.absent:
         breakdown["匹配"] = max(MATCH_ABSENT_CAP, MATCH_ABSENT_EACH * len(match.absent))
         flags.append("属性未写：" + "、".join(match.absent[:3]))

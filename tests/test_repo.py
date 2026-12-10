@@ -501,7 +501,7 @@ def _score(item_id, watch_id, score=80, verdict="值得看"):
 
 
 def _llm(item_id, watch_id, *, ai_delta=4, confidence=0.8, **extra):
-    payload = {"ai_delta": ai_delta, "confidence": confidence, "prompt_version": "hunter-adj-6"}
+    payload = {"ai_delta": ai_delta, "confidence": confidence, "prompt_version": "hunter-adj-8"}
     payload.update(extra)
     repo.score_set_llm(item_id, watch_id, payload)
 
@@ -715,6 +715,30 @@ def test_items_list_hides_mismatch_and_filters_ai(fresh_db):
 
     repo.llm_mark_stale("ok")
     assert [row["item_id"] for row in repo.items_list(watch_id=watch.id, ai="stale")] == ["ok"]
+
+
+def test_pending_llm_all_skips_disabled_watch_and_use_llm_off(fresh_db):
+    auto = _watch("auto")
+    paused = repo.watch_create(Watch(name="paused", keyword="vivo x200 pro", interval_sec=300))
+    silent = repo.watch_create(Watch(name="silent", keyword="vivo x200 pro", interval_sec=300,
+                                     use_llm=False))
+    repo.watch_update(paused.id, {"enabled": False})
+    for watch, item_id, score in (
+        (auto, "keep", 90),
+        (paused, "off", 95),
+        (silent, "nollm", 88),
+    ):
+        repo.item_upsert_card(_card(item_id))
+        repo.score_upsert(item_id, watch.id, ScoreResult(score=score, verdict="值得看"))
+    pending = repo.scores_pending_llm_all(min_score=60, limit=8)
+    assert [row["item_id"] for row in pending] == ["keep"]
+    assert repo.scores_pending_llm_all(min_score=60, limit=8, watch_ids=[]) == []
+    assert [row["item_id"] for row in repo.scores_pending_llm_all(
+        min_score=60, limit=8, watch_ids=[paused.id, silent.id],
+    )] == []
+    assert [row["item_id"] for row in repo.scores_pending_llm_all(
+        min_score=60, limit=8, watch_ids=[auto.id],
+    )] == ["keep"]
 
 
 def test_pending_llm_picks_stale_rows(fresh_db):
