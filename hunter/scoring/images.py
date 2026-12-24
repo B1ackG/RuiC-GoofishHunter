@@ -15,6 +15,7 @@ from typing import Awaitable, Callable, Optional
 
 import httpx
 
+from hunter import httpclient
 from hunter.config import PATHS
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
@@ -70,7 +71,7 @@ async def _http_fetch(url: str) -> Optional[tuple[bytes, str]]:
         "Referer": "https://www.goofish.com/",
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
-    async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
+    async with httpclient.async_client(timeout=12, follow_redirects=True) as client:
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         data = response.content

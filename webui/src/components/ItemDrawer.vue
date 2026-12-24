@@ -108,7 +108,7 @@ const itemLink = computed(() =>
 )
 
 // 顺序与后端 BREAKDOWN_ORDER 一致；「整机」是旧数据里的键名，统一显示成「非整机」
-const breakdownOrder = ['价格', '成色', '卖家', '新鲜度', '竞争', '加分项', '风险', '匹配', '整机', '非整机', 'AI', '封顶']
+const breakdownOrder = ['价格', '成色', '卖家', '新鲜度', '竞争', '加分项', '品牌', '风险', '匹配', '整机', '非整机', 'AI', '封顶']
 const breakdownRows = computed(() =>
   breakdownOrder.flatMap((key) => {
     const value = breakdown.value[key]
@@ -552,7 +552,7 @@ function feedbackClass(value: Exclude<FeedbackValue, ''>): string {
         <div class="flex items-start justify-between gap-4">
           <div>
             <h3 class="text-[14.5px] font-semibold tracking-[-0.01em] text-ink">评分构成</h3>
-            <p class="mt-1 text-[11px] text-ink-2">价格 + 成色 + 卖家 + 新鲜度 + 竞争 + 加分 - 风险 - 匹配 + AI，最后统一封顶</p>
+            <p class="mt-1 text-[11px] text-ink-2">价格（品牌型号按一手价折扣） + 成色 + 卖家 + 新鲜度 + 竞争 + 加分 + 品牌 - 风险 - 匹配 + AI，最后统一封顶</p>
           </div>
           <ScoreMark :score="score" :verdict="verdict" size="lg" stack />
         </div>

@@ -195,12 +195,43 @@ def test_prompt_budget_trims_competitors_before_desc():
     assert "（竞品过多，已省略）" in prompt
 
 
-def test_prompt_version_is_v8():
-    assert llm.PROMPT_VERSION == "hunter-adj-8"
+def test_prompt_version_is_v10():
+    assert llm.PROMPT_VERSION == "hunter-adj-10"
     assert "按最严重的一条定档" in llm.SYSTEM
     assert "禁止用小幅负数敷衍" in llm.SYSTEM
     assert "attr_match" in llm.SYSTEM
     assert "假命中" in llm.SYSTEM
+    assert "品牌型号与杂牌分开看" in llm.SYSTEM
+    assert "不要拿混着白牌/杂牌的" in llm.SYSTEM
+    # 缺图/信息不全默认 0～-3，只有实锤才 -8 以下；高刷高于要求算满足
+    assert "禁止因为缺图或信息少就给 -8～-14" in llm.SYSTEM
+    assert "刷新率高于关注值算满足" in llm.SYSTEM
+
+
+def test_brand_signal_requires_confidence_and_rejects_white_label():
+    base = {"product_model": "ARZOPA G1C 16.1英寸 2K 144Hz",
+            "product_model_confidence": 0.7,
+            "retail_used": True, "retail_discount_pct": 56.2}
+    signal = llm.brand_signal(base)
+    assert signal == {"model": "ARZOPA G1C 16.1英寸 2K 144Hz",
+                      "model_confidence": 0.7, "discount_pct": 56.2}
+    # 置信度不够 / 白牌 / DIY 组装屏 / 空型号都不算品牌
+    assert llm.brand_signal({**base, "product_model_confidence": 0.4}) is None
+    for model in ("无品牌 15.6寸 2K 便携显示器", "16寸 2K（白牌公模）",
+                  "京东方 16寸（DIY/组装屏）", "未知型号", ""):
+        assert llm.brand_signal({**base, "product_model": model}) is None
+
+
+def test_brand_signal_ignores_stale_error_and_unused_retail():
+    payload = {"product_model": "六维鲨 G16Q2", "product_model_confidence": 0.95,
+               "retail_used": True, "retail_discount_pct": 46.1}
+    assert llm.brand_signal(payload, stale=True) is None
+    assert llm.brand_signal({**payload, "error": "timeout"}) is None
+    assert llm.brand_signal(None) is None
+    # 一手价置信度不足（retail_used=False）时只保留品牌识别，不带折扣
+    unused = llm.brand_signal({**payload, "retail_used": False})
+    assert unused["discount_pct"] is None
+    assert unused["model"] == "六维鲨 G16Q2"
 
 
 def test_prompt_asks_for_model_and_retail_price():

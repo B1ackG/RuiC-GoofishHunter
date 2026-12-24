@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,8 @@ class LogBus:
         self._lock = asyncio.Lock()
 
     def emit(self, level: str, message: str, **fields: Any) -> dict:
+        message = re.sub(r"https?://[^\s]+", "[URL]", message)
+        message = re.sub(r"(?i)(bearer|api[_-]?key|token|cookie)[ :=]+[^\s]+", r"\1 ***", message)
         event = {
             "ts": datetime.now().strftime("%H:%M:%S"),
             "level": level,

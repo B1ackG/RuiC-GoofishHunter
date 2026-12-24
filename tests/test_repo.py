@@ -86,6 +86,20 @@ def test_market_prices_skip_note_exclusions(fresh_db):
     assert [price for price, _ in prices] == [2400.0]
 
 
+def test_market_prices_skip_ai_attr_mismatch(fresh_db):
+    watch = repo.watch_create(Watch(name="屏", keyword="16寸 2k 144hz", interval_sec=300))
+    repo.item_upsert_card(_card("ok", 400, title="16寸 2K 144Hz 便携屏"))
+    repo.item_upsert_card(_card("fake", 99, title="15.6寸 2K 144Hz 便携屏"))
+    repo.snapshot_add("ok", watch.id, 400, 1)
+    repo.snapshot_add("fake", watch.id, 99, 1)
+    assert sorted(price for price, _ in repo.market_prices(watch.id)) == [99.0, 400.0]
+
+    repo.score_upsert("fake", watch.id, ScoreResult(
+        score=40, verdict="放弃", match_state="conflict",
+    ))
+    assert [price for price, _ in repo.market_prices(watch.id)] == [400.0]
+
+
 def test_scores_are_isolated_per_watch(fresh_db):
     w1, w2 = _watch("a"), _watch("b")
     repo.item_upsert_card(_card())
@@ -148,7 +162,20 @@ def test_scores_pending_llm_skips_success_and_keeps_errors(fresh_db):
     repo.score_set_llm("ok", watch.id, {"ai_delta": -8, "summary": "漏液"})
     repo.score_set_llm("err", watch.id, {"error": "HTTP 400: thinking", "prompt_version": "x"})
     pending = repo.scores_pending_llm(watch.id, min_score=60, limit=8)
+    assert [row["item_id"] for row in pending] == ["empty"]
+    # 报错刚发生：冷却期内不重试，避免每个闲时循环反复烧 token
+    with dbmod.db() as conn:
+        conn.execute(
+            "UPDATE scores SET llm_at = ? WHERE item_id = 'err'",
+            ((datetime.now() - timedelta(minutes=repo.LLM_ERROR_RETRY_MINUTES + 1))
+             .isoformat(timespec="seconds"),),
+        )
+    pending = repo.scores_pending_llm(watch.id, min_score=60, limit=8)
     assert [row["item_id"] for row in pending] == ["empty", "err"]
+    # 默认 min_score=0：低分商品也排队，自动复核不再被 60 分门槛卡死
+    assert [row["item_id"] for row in repo.scores_pending_llm(watch.id, limit=8)] == [
+        "empty", "err", "low",
+    ]
 
 
 # --------------------------------------------------------------------------- 在售状态
@@ -741,16 +768,17 @@ def test_pending_llm_all_skips_disabled_watch_and_use_llm_off(fresh_db):
     )] == ["keep"]
 
 
-def test_pending_llm_picks_stale_rows(fresh_db):
+def test_pending_llm_skips_stale_rows(fresh_db):
     watch = _watch()
     repo.item_upsert_card(_card("1001"))
     _score("1001", watch.id, score=80)
     _llm("1001", watch.id, ai_delta=4)
     assert repo.scores_pending_llm(watch.id, min_score=60) == []
 
+    # 结论过期不自动重跑，留给用户手动复核
     repo.llm_mark_stale("1001")
-    pending = repo.scores_pending_llm(watch.id, min_score=60)
-    assert [row["item_id"] for row in pending] == ["1001"]
+    assert repo.scores_pending_llm(watch.id, min_score=60) == []
+    assert repo.scores_pending_llm_all(min_score=60, watch_ids=[watch.id]) == []
 
 
 def test_migration_backfills_retail_price_from_basis(fresh_db):

@@ -3,16 +3,18 @@
 设计要点：
 1. 不再每个商品开一个详情页 —— 全部走页面内 mtop 调用；
 2. 商品按 item_id 全局去重，同一个商品被多个关注命中只抓一次详情；
-3. 先算分再决定要不要问 AI；自动复核放到闲时（没有扫描/评分时）跑头部候选；
+3. 先算分再决定要不要问 AI；自动复核放到闲时（没有扫描/评分时）逐条复核在跑关注下所有从未复核的商品（过期结论留手动复核）；
 4. 任何一步失败都写进 runs，页面上能看见卡在哪。
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import time
 import traceback
+import uuid
 from datetime import datetime
 from typing import Optional
 
@@ -43,7 +45,7 @@ from hunter.scoring import llm
 from hunter.scoring import images as image_tools
 from hunter.scoring import retail, websearch
 from hunter.scoring.market import build_market
-from hunter.scoring.rules import ACCESSORY_RE, score_item, search_text
+from hunter.scoring.rules import is_accessory_title, score_item, search_text
 
 
 class Pipeline:
@@ -58,6 +60,8 @@ class Pipeline:
         self._monitoring = False          # 会话监听循环守卫
         self._auto_sending = False        # 自动发送循环守卫
         self._llm_idling = False          # 闲时自动复核守卫
+        # 补全会话上下文前的人为停顿（秒），测试里可以调成 0
+        self._deep_read_delay = (6.0, 12.0)
 
     # ------------------------------------------------------------------ 入口
     async def run_watch(self, watch_id: int, trigger: str = "manual") -> dict:
@@ -117,6 +121,12 @@ class Pipeline:
                 stats["gone"] = gone
                 if self._defer_scan_notify(watch, settings):
                     alerts = []
+                    if watch.notify:
+                        for entry in scored:
+                            item, score = entry["item"], entry["score"]
+                            if not item.get("sold_at") and score["score"] >= watch.min_score:
+                                repo.claim_alert(item["item_id"], watch.id, item.get("price"),
+                                                 score["score"], defer=True)
                     notify_tail = "，过线的等 AI 复核后再推"
                 else:
                     alerts = await self._notify(watch, scored)
@@ -481,9 +491,11 @@ class Pipeline:
         bucket = parsers.storage_bucket(spec)
         market = build_market(samples, item_spec=bucket, min_samples=min_samples)
         existing = repo.score_get(card.item_id, watch.id)
+        stale_llm = bool((existing or {}).get("llm_stale"))
         ai_delta, ai_hard = llm.contribution(
-            (existing or {}).get("llm"), stale=bool((existing or {}).get("llm_stale")),
+            (existing or {}).get("llm"), stale=stale_llm,
         )
+        ai_brand = llm.brand_signal((existing or {}).get("llm"), stale=stale_llm)
         result = score_item(
             title=item.get("title", ""),
             price=item.get("price"),
@@ -500,8 +512,9 @@ class Pipeline:
             ai_delta=ai_delta,
             ai_hard=ai_hard,
             ai_match=llm.attr_override(
-                (existing or {}).get("llm"), stale=bool((existing or {}).get("llm_stale")),
+                (existing or {}).get("llm"), stale=stale_llm,
             ),
+            ai_brand=ai_brand,
         )
         repo.score_upsert(card.item_id, watch.id, result)
         if allow_network:
@@ -670,6 +683,7 @@ class Pipeline:
         desc = (detail.desc if detail else "") or item.get("desc") or ""
         spec = (detail.spec if detail else "") or item.get("spec_key") or ""
         delta, hard = llm.contribution(payload)
+        ai_brand = llm.brand_signal(payload)
         result = score_item(
             title=item.get("title", ""),
             price=item.get("price"),
@@ -686,6 +700,7 @@ class Pipeline:
             ai_delta=delta,
             ai_hard=hard,
             ai_match=llm.attr_override(payload),
+            ai_brand=ai_brand,
         )
         repo.score_upsert(item_id, watch.id, result)
         entry["result"] = result
@@ -709,7 +724,7 @@ class Pipeline:
         if not model_name:
             return payload
         # 配件/非整机不套整机一手价，避免拿手机价去算保护壳的折扣
-        if ACCESSORY_RE.search(model_name) or ACCESSORY_RE.search(item.get("title") or ""):
+        if is_accessory_title(model_name) or is_accessory_title(item.get("title") or ""):
             return payload
         query = websearch.build_query(model_name, item.get("title") or "")
         if not query:
@@ -983,7 +998,19 @@ class Pipeline:
             return
         await self._notify(watch, [entry])
 
-    async def _notify(self, watch: Watch, scored: list[dict]) -> list[dict]:
+    async def retry_alerts(self) -> None:
+        for row in await asyncio.to_thread(repo.due_alerts):
+            watch = repo.watch_get(row["watch_id"])
+            score = repo.score_get(row["item_id"], row["watch_id"])
+            if not watch or not watch.enabled or not score:
+                continue
+            entry = self._entry_from_score(score)
+            if entry and entry["item"].get("price") == row["price"]:
+                reviewed = (not score.get("llm_stale") and not score.get("llm_error")
+                            and (score.get("llm") or {}).get("ai_delta") is not None)
+                await self._notify(watch, [entry], fallback=row["channel"] == "await_ai" and not reviewed)
+
+    async def _notify(self, watch: Watch, scored: list[dict], *, fallback: bool = False) -> list[dict]:
         if not scored or not watch.notify:
             return []
         settings = repo.settings_all()
@@ -998,20 +1025,39 @@ class Pipeline:
             price = item.get("price")
             if item.get("sold_at"):
                 continue
-            if repo.alert_exists(item["item_id"], watch.id, price):
-                continue
             title, body = format_alert(item, score)
-            payload = {"title": title, "body": body, "quiet": quiet}
-            if quiet:
-                repo.alert_add(item["item_id"], watch.id, price, score["score"], "quiet", True, payload)
-                BUS.emit("info", "静默时段，已收进站内提醒", watch=watch.name)
-                sent.append(entry)
+            row = repo.claim_alert(item["item_id"], watch.id, price, score["score"])
+            if not row:
                 continue
-            results = await send(title, body, settings)
-            ok = any(results.values()) if results else False
-            repo.alert_add(item["item_id"], watch.id, price, score["score"],
-                           ",".join(results) or "console", ok or not results, payload)
-            sent.append(entry)
+            pending_ai = fallback or bool(row["failed_channels"] and
+                                          json.loads(row["payload_json"] or "{}").get("pending_ai"))
+            if pending_ai:
+                title = "【AI 尚未复核】" + title
+            payload = {"title": title, "body": body, "quiet": quiet, "pending_ai": pending_ai}
+            options = settings
+            if row["failed_channels"] and quiet:
+                repo.delay_alert(row["id"])
+                continue
+            if row["failed_channels"]:
+                enabled = {v.strip() for v in settings.get("notify_channels", "").split(",")}
+                retry = [v for v in row["failed_channels"].split(",") if v in enabled]
+                options = {**settings, "notify_channels": ",".join(retry)}
+            if quiet:
+                results = {"quiet": True}
+                BUS.emit("info", "静默时段，已收进站内提醒", watch=watch.name)
+            else:
+                try:
+                    results = await send(title, body, options)
+                except Exception as exc:
+                    BUS.emit("warn", f"通知服务异常：{type(exc).__name__}", watch=watch.name)
+                    results = {c.strip(): False for c in options.get("notify_channels", "").split(",")
+                               if c.strip()} or {"console": False}
+            attempts = repo.finish_alert(row, results, payload)
+            if results and not all(results.values()):
+                warning = "已达到重试上限" if attempts >= 4 else "将重试失败渠道"
+                BUS.emit("warn", f"通知未全部送达，{warning}", watch=watch.name)
+            if not results or any(results.values()):
+                sent.append(entry)
 
         # 一次超过 3 条时再补一条汇总，避免刷屏
         if len([e for e in sent]) > 3 and settings.get("digest_enabled", "1") == "1" and not quiet:
@@ -1020,9 +1066,12 @@ class Pipeline:
         return sent
 
     async def adjudicate_idle(self) -> dict:
-        """闲时自动复核：没有扫描、没有评分时才跑头部候选。
+        """闲时自动复核：没有扫描、没有评分时，把在跑关注下所有从未复核的商品逐条复核。
 
+        不再只挑分数过线的头部：低分商品也复核，避免「先规则分压下去 → 永远轮不到 AI 复核」
+        的死锁。结论过期（llm_stale=1）的商品不自动重跑，留给用户在详情里手动复核。
         只复核目前在跑（已启用且开了 AI）的关注下的商品；暂停的关注不花钱。
+        按分数从高到低排队，每次最多 llm_top_n 条。
         一条一条做，做完一条再看一眼是不是闲着；扫描一旦开始，剩下的让路。
         卖家画像才碰浏览器，LLM 请求本身不占会话锁。
         """
@@ -1047,7 +1096,7 @@ class Pipeline:
         if not active_ids:
             return {"skipped": True, "reason": "empty"}
         pending = repo.scores_pending_llm_all(
-            min_score=llm.MIN_SCORE, limit=limit, watch_ids=active_ids,
+            limit=limit, watch_ids=active_ids,
         )
         if not pending:
             return {"skipped": True, "reason": "empty"}
@@ -1055,7 +1104,7 @@ class Pipeline:
         self._llm_idling = True
         self._account_profiles_fetched.clear()
         ok = fail = deferred = 0
-        BUS.emit("info", f"闲时 AI 复核 {len(pending)} 条候选（仅在跑关注）")
+        BUS.emit("info", f"闲时 AI 复核 {len(pending)} 条候选（仅在跑关注，未复核）")
         try:
             for row in pending:
                 if not self.is_idle():
@@ -1268,7 +1317,7 @@ class Pipeline:
 
     # ------------------------------------------------------------------ 私信（写操作）
     async def send_message(self, item_id: str, text: str, *, request_id: str = "",
-                           watch_id: Optional[int] = None) -> dict:
+                           watch_id: Optional[int] = None, auto: bool = False) -> dict:
         """把一句话发给卖家。一次调用最多发一条，失败不自动重试。"""
         init_db()
         settings = repo.settings_all()
@@ -1283,6 +1332,11 @@ class Pipeline:
             return {"ok": False, "code": "too_long", "error": f"消息太长了，最多 {max_len} 个字"}
 
         rid = (request_id or "").strip()
+        if auto and watch_id is None:
+            raise ValueError("自动发送必须指定关注")
+        if not auto and rid.lower().startswith(("auto:", "legacy:")):
+            return {"ok": False, "code": "invalid", "error": "请求编号使用了保留前缀"}
+        rid = rid or uuid.uuid4().hex
         if rid:
             previous = repo.message_by_request(rid)
             if previous:
@@ -1339,6 +1393,9 @@ class Pipeline:
                 request_id=rid or None,
             )
 
+        def before_send() -> bool:
+            return repo.reserve_send(rid, item_id, seller_id, watch_id if auto else None, check_only=True)
+
         self._sending.add(item_id)
         lock = self.hub.session_lock(account)
         acquired = False
@@ -1349,16 +1406,18 @@ class Pipeline:
             except asyncio.TimeoutError:
                 return {"ok": False, "code": "busy", "error": "浏览器正被另一个任务占用，稍后再发"}
 
+            if not repo.reserve_send(rid, item_id, seller_id, watch_id if auto else None):
+                return {"ok": False, "code": "blocked", "error": "发送条件已变化、额度不足或请求已处理"}
             BUS.emit("info", f"正在把话术发给「{(item.get('title') or '')[:20]}」的卖家…", item=item_id)
             try:
                 result = await self.hub.send_chat(
-                    account, item_id, seller_id, body, mode="auto", pace_sec=pace
+                    account, item_id, seller_id, body, mode="auto", pace_sec=pace, before_send=before_send
                 )
             except ChatPageUnusable as exc:
                 if fallback and exc.reason == "no_input":
                     BUS.emit("warn", "移动端会话页不可用，改用桌面窗口再试一次", item=item_id)
                     result = await self.hub.send_chat(
-                        account, item_id, seller_id, body, mode="desktop", pace_sec=pace
+                        account, item_id, seller_id, body, mode="desktop", pace_sec=pace, before_send=before_send
                     )
                 else:
                     raise
@@ -1402,9 +1461,9 @@ class Pipeline:
             return {"ok": False, "code": exc.reason, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            audit("failed", "timeout", error=exc)
-            BUS.emit("error", f"发送失败：{exc}", item=item_id, contact=True)
-            return {"ok": False, "code": "timeout", "error": f"{type(exc).__name__}: {exc}"}
+            audit("unconfirmed", "timeout", error=exc)
+            BUS.emit("error", "无法确认发送结果，请检查会话", item=item_id, contact=True)
+            return {"ok": False, "code": "unconfirmed", "error": "请先检查会话，避免重复发送"}
         finally:
             if acquired:
                 lock.release()
@@ -1432,10 +1491,10 @@ class Pipeline:
             return {"skipped": True, "reason": "cooldown", "cooldown_remaining": int(remaining)}
 
         self._monitoring = True
-        stats = {"inbox": 0, "conversations": 0, "new": 0, "failed": 0}
-        # 首次监听只建立基线：历史消息照常入库，但标成 seen，避免一开机刷屏。
+        stats = {"inbox": 0, "conversations": 0, "new": 0, "failed": 0, "skipped": 0, "baseline": 0}
+        # 基线按「会话」判断：某个会话第一次监听到时，历史消息标 seen，避免一开机刷屏；
+        # 之后这个会话再出现的消息才是 new。全局标记只用于文档/兼容。
         baseline_done = settings.get("chat_monitor_baseline_v1", "0") == "1"
-        observed_state = "new" if baseline_done else "seen"
         lock = self.hub.session_lock(account)
         acquired = False
         try:
@@ -1445,7 +1504,9 @@ class Pipeline:
             except asyncio.TimeoutError:
                 return {"skipped": True, "reason": "busy"}
 
-            # 1) 抓会话列表
+            max_conv = self._positive_int(settings.get("chat_monitor_max_conversations"), 10)
+            # 1) 抓会话列表（只读：解析页面自身的 IM WebSocket 帧）
+            source = "inbox"
             try:
                 inbox = await self.hub.read_im_inbox(account)
             except LoginRequired as exc:
@@ -1468,45 +1529,113 @@ class Pipeline:
                 if row and row.get("status") in {"expired", "login"}:
                     repo.account_set_status(row["id"], "ok")
             stats["inbox"] = len(inbox)
-            if not baseline_done:
+            if not inbox:
+                # 列表拿不到（页面改版/同步失败）时降级到本地「有来往」的会话，别整轮空转
+                inbox = repo.chat_monitor_candidates(max_conv)
+                source = "local" if inbox else "none"
+            if inbox and not baseline_done:
                 repo.settings_set({"chat_monitor_baseline_v1": "1"})
 
-            max_conv = self._positive_int(settings.get("chat_monitor_max_conversations"), 10)
-            # 2) 逐个会话抓消息（只翻前 N 个，保护账号）
+            # 2) 从会话列表帧里识别卖家新回复。
+            #    列表帧已经带「最后一条消息 + 发送者 + 时间」，够判断有没有新回复；
+            #    不再逐个打开会话页——连续打开 3 个会话页就会触发全屏验证码。
+            touched: list[dict] = []
             for conv in inbox[:max_conv]:
                 item_id = str(conv.get("item_id") or "").strip()
                 seller_id = str(conv.get("seller_id") or "").strip()
                 nick = str(conv.get("nick") or "").strip()
                 if not item_id or not seller_id.isdigit():
-                    # 列表没带 ID 的会话跳过：没有 ID 无法稳定去重，也无法关联商品
+                    # 没有数字 ID 的会话无法稳定去重，也无法关联商品
                     continue
+                last_sender = str(conv.get("last_sender") or "").strip()
+                if last_sender and last_sender != seller_id:
+                    # 最后一条是我方/系统消息：这个会话没有卖家新回复
+                    stats["skipped"] += 1
+                    continue
+                conv_ts = self._int_or_zero(conv.get("ts"))
+                unread = self._int_or_zero(conv.get("unread"))
+                last_ts = repo.chat_last_observed_ts(item_id, seller_id)
+                if conv_ts and last_ts and conv_ts <= last_ts and not unread:
+                    stats["skipped"] += 1
+                    continue
+                text = re.sub(r"\s+", " ", str(conv.get("last_message") or "")).strip()
+                if len(text) < 2:
+                    stats["skipped"] += 1
+                    continue
+                observed_before = repo.chat_observed_exists(item_id, seller_id)
+                first_time = not observed_before
+                # 首次见到这个会话：只有「我们主动联系过 + 消息很新」才算新回复，
+                # 否则当历史基线入库（避免刚开启监听就把几天的旧消息全推一遍）。
+                fresh_ms = 6 * 3600 * 1000
+                is_recent = bool(conv_ts) and (int(time.time() * 1000) - conv_ts) <= fresh_ms
+                notify = observed_before or (repo.item_has_sent_message(item_id) and is_recent)
+                if not nick:
+                    item_row = repo.item_get(item_id) or {}
+                    nick = str(item_row.get("seller_nick") or "").strip()
+                msg_id = str(conv.get("last_message_id") or "").strip()
+                import hashlib
+                fp = hashlib.sha1(
+                    f"im|{item_id}|{seller_id}|{msg_id or text}".encode("utf-8")
+                ).hexdigest()
+                new_id = repo.chat_message_add(
+                    item_id=item_id, seller_id=seller_id, seller_nick=nick,
+                    account=account, direction="seller", role="observed",
+                    text=text, fingerprint=fp,
+                    state=("new" if notify else "seen"),
+                    raw={
+                        "unread": unread,
+                        "ts": conv_ts,
+                        "message_id": msg_id,
+                        "source": source,
+                    },
+                )
+                stats["conversations"] += 1
+                if first_time:
+                    stats["baseline"] += 1
+                if new_id and notify:
+                    stats["new"] += 1
+                if new_id and notify:
+                    touched.append(conv)
+
+            # 3) 有新回复且开着 AI 建议时，最多补全 1 个会话的上下文（多翻必被风控）
+            if touched and stats["new"] and settings.get("chat_auto_reply_enabled", "1") == "1":
+                conv = touched[0]
+                # 像人一样停一下再打开，降低被判定为脚本的概率
+                await asyncio.sleep(random.uniform(*self._deep_read_delay))
                 try:
-                    messages = await self.hub.read_im_conversation(account, item_id, seller_id)
-                except (LoginRequired, RiskControl):
-                    raise
+                    messages = await self.hub.read_im_conversation(
+                        account, str(conv.get("item_id")), str(conv.get("seller_id"))
+                    )
+                except RiskControl as exc:
+                    BUS.emit("warn", f"补全会话上下文触发风控，本轮停止：{exc}", contact=True)
+                    messages = []
+                except LoginRequired as exc:
+                    BUS.emit("warn", f"补全会话上下文时登录态失效：{exc}", contact=True)
+                    messages = []
                 except Exception as exc:  # noqa: BLE001
                     stats["failed"] += 1
-                    BUS.emit("warn", f"读取会话失败 {item_id[:12]}：{exc}", contact=True)
-                    continue
-                stats["conversations"] += 1
+                    BUS.emit("warn", f"补全会话上下文失败：{exc}", contact=True)
+                    messages = []
+                # 历史消息只补库、不提醒：提醒已经在第 2 步按「最后一条」发过了
                 for msg in messages:
                     if str(msg.get("direction") or "seller") != "seller":
-                        continue  # 只记卖家消息；我方消息由 messages 表审计
+                        continue
                     text = re.sub(r"\s+", " ", str(msg.get("text") or "")).strip()
                     if len(text) < 2:
                         continue
+                    msg_id = str(msg.get("message_id") or "").strip()
+                    msg_ts = self._int_or_zero(msg.get("ts"))
                     import hashlib
                     fp = hashlib.sha1(
-                        f"im|{item_id}|{seller_id}|{text}".encode("utf-8")
+                        f"im|{conv.get('item_id')}|{conv.get('seller_id')}|{msg_id or text}".encode("utf-8")
                     ).hexdigest()
-                    new_id = repo.chat_message_add(
-                        item_id=item_id, seller_id=seller_id, seller_nick=nick,
-                        account=account, direction="seller", role="observed",
-                        text=text, fingerprint=fp, state=observed_state,
-                        raw={"unread": conv.get("unread", 0)},
+                    repo.chat_message_add(
+                        item_id=str(conv.get("item_id")), seller_id=str(conv.get("seller_id")),
+                        seller_nick=str(conv.get("nick") or ""), account=account,
+                        direction="seller", role="observed", text=text,
+                        fingerprint=fp, state="seen",
+                        raw={"ts": msg_ts, "message_id": msg_id, "source": "deep"},
                     )
-                    if new_id and observed_state == "new":
-                        stats["new"] += 1
 
             if stats["new"]:
                 unseen = repo.chat_unseen_count()
@@ -1520,11 +1649,34 @@ class Pipeline:
                     await send(title, body, settings)
                 except Exception:  # noqa: BLE001
                     pass
+            elif stats["baseline"]:
+                BUS.emit(
+                    "info",
+                    f"监听会话：首次入库 {stats['baseline']} 个会话的历史消息（不提醒），"
+                    f"之后的新回复才会推送",
+                    contact=True,
+                )
+            elif stats["conversations"]:
+                BUS.emit(
+                    "info",
+                    f"监听会话：检查 {stats['conversations']} 个会话，没有卖家新回复"
+                    f"（跳过 {stats['skipped']} 个无变化）",
+                    contact=True,
+                )
+            elif source == "none":
+                BUS.emit("warn", "监听会话：没拿到会话列表，本地也没有可检查的会话", contact=True)
             return stats
         finally:
             if acquired:
                 lock.release()
             self._monitoring = False
+
+    @staticmethod
+    def _int_or_zero(value: object) -> int:
+        try:
+            return max(0, int(value))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0
 
     def conversation_context(self, item_id: str, limit: int = 40) -> list[dict]:
         """合并监听到的卖家消息 + 我方发送审计，按时间正序给 AI 看。"""
@@ -1552,7 +1704,7 @@ class Pipeline:
         """给 state=new 的卖家消息生成 AI 回复建议草稿（不发送）。"""
         init_db()
         settings = repo.settings_all()
-        if settings.get("chat_auto_reply_enabled", "0") != "1":
+        if settings.get("chat_auto_reply_enabled", "1") != "1":
             return {"skipped": True, "reason": "disabled"}
         pending = repo.chat_pending_observed(limit=limit)
         ok = fail = 0
@@ -1594,6 +1746,8 @@ class Pipeline:
         settings = repo.settings_all()
         if settings.get("chat_auto_send_enabled", "0") != "1":
             return {"skipped": True, "reason": "disabled"}
+        if settings.get("contact_enabled") != "1":
+            return {"skipped": True, "reason": "disabled"}
         if self._auto_sending:
             return {"skipped": True, "reason": "running"}
         if self._running or self._monitoring or self._sending:
@@ -1627,8 +1781,8 @@ class Pipeline:
             if not text:
                 stats["no_text"] = 1
                 return stats
-            rid = f"auto:{item_id}:{int(datetime.now().timestamp())}"
-            result = await self.send_message(item_id, text, request_id=rid, watch_id=None)
+            rid = f"auto:{item_id}"
+            result = await self.send_message(item_id, text, request_id=rid, watch_id=row["watch_id"], auto=True)
             if result.get("ok"):
                 stats["sent"] = 1
                 BUS.emit("ok", f"自动开场白已发送：{(row.get('title') or '')[:20]}",

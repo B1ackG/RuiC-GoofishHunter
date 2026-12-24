@@ -16,6 +16,7 @@ from datetime import datetime, time as dtime
 
 import httpx
 
+from hunter import httpclient
 from hunter.logbus import BUS
 
 # 已注册的 PowerShell AUMID：未打包应用也能弹出 Toast。
@@ -107,13 +108,13 @@ async def send(title: str, body: str, settings: dict[str, str]) -> dict[str, boo
             BUS.emit("warn", f"通知 desktop 发送失败：{exc}")
     if not remote:
         return results
-    async with httpx.AsyncClient(timeout=12) as client:
+    async with httpclient.async_client(timeout=12) as client:
         for channel in remote:
             try:
                 results[channel] = await _send_one(client, channel, title, body, settings)
             except Exception as exc:  # noqa: BLE001
                 results[channel] = False
-                BUS.emit("warn", f"通知 {channel} 发送失败：{exc}")
+                BUS.emit("warn", f"通知 {channel} 发送失败：{type(exc).__name__}")
     return results
 
 

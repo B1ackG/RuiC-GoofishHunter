@@ -21,11 +21,11 @@ Scheduler._auto_send_loop → Pipeline.auto_send_greetings
   → Pipeline.send_message → BrowserHub.send_chat → messages 审计
 
 Scheduler._monitor_loop → Pipeline.monitor_replies
-  → BrowserHub.read_im_inbox（只读会话列表）
-  → BrowserHub.read_im_conversation（只读完整会话）
-  → repo.chat_message_add（fingerprint 去重）
+  → BrowserHub.read_im_inbox（只读，解析 /im 页面的 IM WebSocket 会话列表帧）
+  → repo.chat_message_add（sha1(item|seller|messageId) 去重）
   → notify.send（新回复提醒）
   → Pipeline.generate_suggestions（可选，AI 草稿）
+  → BrowserHub.read_im_conversation（可选，仅补 1 个会话的上下文）
 ```
 
 ## 1. 手动发消息（原有能力）
@@ -57,28 +57,36 @@ https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 - 商品在售（`sold_at IS NULL`）；
 - 卖家 ID 是明文数字；
 - 最新合成分 ≥ `chat_auto_send_min_score`（默认 85）；规格写错 / 属性全未命中的不进候选；
-- `messages` 表里从来没给这个商品发过消息。
+- 关注仍启用，商品和对应评分在最近 24 小时内更新，AI 评分未标记过期。
+- `send_ledger` 中没有这个商品的历史发送或预占记录。
 
 话术来源：
 
 1. `chat_greeting_template` 非空：直接用固定模板，不调 AI；
 2. 否则调用 `messaging.generate_greeting`，结合商品标题/描述/成色/规格、卖家画像、市场价中位数、AI 复核意见生成 40–90 字开场白。
 
-真实发送仍受 `contact_enabled` 总开关控制；每日受 `chat_auto_send_daily_limit` 限制；成功/失败全部进 `messages` 审计。
+真实发送受 `contact_enabled` 总开关控制。生成话术后，在事务中按 `chat_auto_send_daily_limit` 预占当天的额度，实际点击前再次检查开关、关注、卖家、评分和额度。确认成功、结果未知和中断未完成的自动发送都占用额度，明确未发送的失败不计入额度。
+
+`messages` 保存聊天审计详情。`send_ledger` 仅保存请求编号、商品编号、状态和时间。清理商品时保留后者，避免重置当日额度或重复联系。升级时自动导入仍存在的历史记录，升级前已经删除的联系记录无法恢复。进程中断后不会自动重发，请在闲鱼中人工核对。
+
+回读确认要求输入框已清空且会话中与全文一致的我方消息数量增加。页面结构变化或超长消息可能导致无法确认。点击超时后不会再补按回车。聊天截图默认关闭，调试时可在进程环境中设置 `HUNTER_CHAT_SCREENSHOTS=1`。
 
 ## 3. 监听卖家回复（只读，默认开）
 
-每个监听周期：
+每个监听周期只打开 **1 个页面**（`https://www.goofish.com/im`），解析页面自身 IM WebSocket 推来的会话列表帧，不再逐个打开会话页：
 
-1. 打开 `https://www.goofish.com/im`，只读抓取会话列表；
-2. 取前 `chat_monitor_max_conversations` 个带 `itemId + peerUserId` 的会话；
-3. 逐个打开会话页，只读抓取消息气泡；
-4. 只保留卖家消息，用 `sha1(item_id|seller_id|text)` 去重；
-5. 新消息写入 `chat_messages(role=observed, state=new)`，并通过已配置的通知渠道提醒。
+1. 会话列表帧里每个会话都带 `itemId`、`itemSellerId`、`itemTitle`、最后一条消息的文本 / 发送者 / 时间 / `messageId`；
+2. 只看「最后一条是卖家发的」会话，用 `modifyTime` 和已入库的 `raw.ts` 比较，没变化就跳过；
+3. 新消息写入 `chat_messages(role=observed, state=new)`，用 `sha1(item|seller|messageId)` 去重，并通过已配置的通知渠道提醒；
+4. 有 `unread` 时即使时间没变也会重读，避免漏掉同一毫秒的连发。
 
-**首次运行只建立基线**：历史消息照常入库，但标成 `seen`，避免开机刷屏。之后只把新出现的文本标为 `new`。
+**为什么不逐个开会话页**：实测连续打开 3 个 `im?itemId=...&peerUserId=...` 就会弹 1374×915 的全屏验证码，监听会被自己的读取动作打死。所以监听阶段只读列表帧，成本固定为 1 次页面加载。
 
-> 注意：闲鱼 IM 的类名带哈希，前端改版会导致选择器失效。提供了只读探测脚本校准，见下文。
+**基线**：某个会话第一次被监听到时，历史消息照常入库但标成 `seen`，避免刚开启就把几天的旧消息全推一遍。只有「已经监听到过这个会话」或「我们主动发过消息 + 消息在 6 小时内」的回复才算 `new`。
+
+**补全上下文**（可选）：检测到新回复且 `chat_auto_reply_enabled=1` 时，会像人一样停 6–12 秒，再打开 **最多 1 个** 会话页把历史补齐（只补库、不重复提醒）。补全途中撞上验证码会记一条 warn 并结束本轮，不会把整轮监听判失败。
+
+> 注意：闲鱼 IM 的类名带哈希，DOM 只作兜底（`JS_EXTRACT_IM_MESSAGES`）。真正的数据来源是 WebSocket 帧，页面改版时优先用 `scripts/probe_im_ws.py` 重新校准，见下文。
 
 ## 4. AI 回复建议（只读草稿，默认开）
 
@@ -101,7 +109,7 @@ https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 | `contact_max_len` | `500` | 单条话术字数上限 |
 | `chat_monitor_enabled` | `1` | 监听卖家回复（只读） |
 | `chat_monitor_interval_sec` | `300` | 监听周期（秒） |
-| `chat_monitor_max_conversations` | `10` | 每轮最多翻几个会话 |
+| `chat_monitor_max_conversations` | `10` | 每轮最多看列表里前几个会话（按最后消息时间倒序） |
 | `chat_monitor_lookback_hours` | `72` | 预留：历史会话回看窗口 |
 | `chat_auto_reply_enabled` | `1` | AI 自动生成回复建议（只读草稿） |
 | `chat_auto_send_enabled` | `0` | 自动给高分商品发开场白（写操作） |
@@ -112,28 +120,35 @@ https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 | `chat_greeting_template` | 空 | 固定开场白；非空时优先用它 |
 | `chat_reply_style` | 空 | AI 回复风格偏好 |
 
-内部基线标记：`chat_monitor_baseline_v1`（首次监听后置 1，不需要用户配置）。
+内部基线标记：`chat_monitor_baseline_v1`（首次成功监听后置 1，仅作兼容；真正的基线按会话判断）。
 
-## 6. 探测与校准 IM 选择器
+## 6. 探测与校准 IM 数据
 
-`read_im_inbox` / `read_im_conversation` 使用多套 fallback 选择器，但闲鱼 DOM 会变。怀疑监听抓不到时：
+监听主要依赖页面自身的 IM WebSocket 帧，抓不到时先跑只读探测（**先停掉本地服务**，独占浏览器 profile）：
 
 ```bash
-# 先停掉本地服务，独占浏览器 profile
-.venv/Scripts/python scripts/probe_im.py
-# 或指定一个已知会话
-.venv/Scripts/python scripts/probe_im.py --item 1101689613531 --seller 1086438692
-# 桌面形态
-.venv/Scripts/python scripts/probe_im.py --mode desktop
+# 看会话列表帧：打印 final_url / 帧数量，产物在 ~/.ruic-goofish-hunter/shots/im_ws_*.json
+.venv/Scripts/python scripts/probe_im_ws.py
+# 看单个会话页的消息帧
+.venv/Scripts/python scripts/probe_im_ws.py --item 1101689613531 --seller 1086438692
+# 桌面形态（通常会被判「非法访问」，只用于排查）
+.venv/Scripts/python scripts/probe_im_ws.py --item 1101689613531 --seller 1086438692 --mode desktop
 ```
 
-脚本只导航、只截图、只 `evaluate`，**绝不点击发送**。产物在 `~/.ruic-goofish-hunter/shots/im_probe_*`：
+产物里重点看：
 
-- `im_inbox_*.png/.html`：会话列表页；
-- `im_conversation_*.png/.html`：单个会话页；
-- `im_probe_*.json`：页面文本、风控/登录标记、选择器提取结果。
+- `frames[].body.body.userConvs`：会话列表（`singleChatConversation.extension` 里有 `itemId` / `itemSellerId`）；
+- `frames[].body.body.userMessageModels`：会话消息历史（`content.custom.summary` 是文本）；
+- `final_url` 落在 `passport.goofish.com` 说明登录态失效。
 
-根据 `extracted` 是否为空、HTML 里的真实类名，调整 `session.py` 的 `JS_EXTRACT_IM_LIST` / `JS_EXTRACT_IM_MESSAGES`。
+DOM 兜底选择器失效时用老的 DOM 探测校准（只导航、只截图）：
+
+```bash
+.venv/Scripts/python scripts/probe_im.py
+.venv/Scripts/python scripts/probe_im.py --item 1101689613531 --seller 1086438692
+```
+
+根据 `extracted` 是否为空、HTML 里的真实类名，调整 `JS_EXTRACT_IM_LIST` / `JS_EXTRACT_IM_MESSAGES`。
 
 ## 7. 风控与安全边界
 

@@ -516,23 +516,34 @@ export type SettingsPayload = Record<string, string>
 
 // --------------------------------------------------------------------------- 接口
 
-export function getHealth(): Promise<Health> {
-  return get<Health>('/health')
+export function getHealth(signal?: AbortSignal): Promise<Health> {
+  return get<Health>('/health', signal)
+}
+
+function withTimeout<T>(run: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), ms)
+  return run(controller.signal).finally(() => window.clearTimeout(timer))
 }
 
 export function restartService(): Promise<{ ok: boolean; restarting: boolean }> {
-  return send<{ ok: boolean; restarting: boolean }>('/system/restart', 'POST')
+  return withTimeout(
+    (signal) => request<{ ok: boolean; restarting: boolean }>('/system/restart', { method: 'POST', signal }),
+    5000,
+  )
 }
 
-export async function waitUntilHealthy(timeoutMs = 25000): Promise<boolean> {
+export async function waitUntilHealthy(timeoutMs = 60000): Promise<boolean> {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
     await new Promise((resolve) => window.setTimeout(resolve, 400))
     try {
-      const health = await getHealth()
+      // 单次探测必须有超时：端口被幽灵监听占住时 TCP 能连上却永远不回包，
+      // 不带超时的 fetch 会一直挂着，页面就永远停在“正在重启…”。
+      const health = await withTimeout((signal) => getHealth(signal), 1500)
       if (health.ok && !health.restarting) return true
     } catch {
-      // 进程还没起来
+      // 进程还没起来，或这一次探测超时
     }
   }
   return false

@@ -1,5 +1,6 @@
 """会话监听、AI 建议与自动开场白：全部用 FakeHub / mock，不启动浏览器。"""
 import asyncio
+import time
 
 import pytest
 
@@ -130,27 +131,83 @@ async def test_monitor_clears_expired_after_successful_inbox(fresh_db):
 
 async def test_monitor_baseline_then_new_and_dedup(fresh_db):
     repo.account_ensure("default")
-    hub = FakeMonitorHub(
-        inbox=[{"item_id": "1001", "seller_id": "9001", "nick": "小明", "unread": 1}],
-        conversations={"1001": [{"direction": "seller", "text": "你好，在吗"}]},
-    )
+    now_ms = int(time.time() * 1000)
+
+    def conv(text="你好，在吗", mid="m1", ts=None, unread=1):
+        return {"item_id": "1001", "seller_id": "9001", "nick": "小明",
+                "last_message": text, "last_sender": "9001",
+                "last_message_id": mid, "ts": ts or now_ms, "unread": unread}
+
+    hub = FakeMonitorHub(inbox=[conv()])
     pipeline = Pipeline(hub=hub)
+    pipeline._deep_read_delay = (0.0, 0.0)
 
     first = await pipeline.monitor_replies()
-    assert first["new"] == 0  # 首次只建基线
+    assert first["new"] == 0  # 没联系过、首次见到：只建基线
     rows = repo.chat_messages_for_item("1001")
     assert len(rows) == 1 and rows[0]["state"] == "seen"
 
-    # 同一句不重复提醒
+    # 同一条不重复入库
     second = await pipeline.monitor_replies()
     assert second["new"] == 0
     assert len(repo.chat_messages_for_item("1001")) == 1
 
-    # 新句子会产生 new
-    hub.conversations["1001"].append({"direction": "seller", "text": "最低 1800"})
+    # 卖家回了新的一句：产生 new
+    hub.inbox = [conv(text="最低 1800", mid="m2", ts=now_ms + 5000)]
     third = await pipeline.monitor_replies()
     assert third["new"] == 1
     assert repo.chat_unseen_count() == 1
+
+
+async def test_monitor_first_reply_for_contacted_item_is_new(fresh_db):
+    """我们主动联系过的商品，第一次监听到的卖家回复应该提醒，而不是当历史基线。"""
+    repo.account_ensure("default")
+    repo.item_upsert_card(_item())
+    repo.message_add(item_id="1001", text="你好，这台还在吗", status="sent",
+                     seller_id="9001", request_id="r1")
+    now_ms = int(time.time() * 1000)
+    hub = FakeMonitorHub(inbox=[{
+        "item_id": "1001", "seller_id": "9001", "nick": "小明",
+        "last_message": "在的", "last_sender": "9001",
+        "last_message_id": "m1", "ts": now_ms, "unread": 1,
+    }])
+    pipeline = Pipeline(hub=hub)
+    pipeline._deep_read_delay = (0.0, 0.0)
+    result = await pipeline.monitor_replies()
+    assert result["new"] == 1
+    assert repo.chat_messages_for_item("1001")[0]["state"] == "new"
+
+
+async def test_monitor_old_history_is_not_notified(fresh_db):
+    """联系过但消息是几天前的：当历史基线，不刷屏。"""
+    repo.account_ensure("default")
+    repo.item_upsert_card(_item())
+    repo.message_add(item_id="1001", text="你好", status="sent", seller_id="9001", request_id="r1")
+    old_ms = int(time.time() * 1000) - 3 * 24 * 3600 * 1000
+    hub = FakeMonitorHub(inbox=[{
+        "item_id": "1001", "seller_id": "9001", "nick": "小明",
+        "last_message": "好的", "last_sender": "9001",
+        "last_message_id": "m1", "ts": old_ms, "unread": 0,
+    }])
+    pipeline = Pipeline(hub=hub)
+    pipeline._deep_read_delay = (0.0, 0.0)
+    result = await pipeline.monitor_replies()
+    assert result["new"] == 0
+    assert repo.chat_messages_for_item("1001")[0]["state"] == "seen"
+
+
+async def test_monitor_ignores_conversation_whose_last_message_is_mine(fresh_db):
+    """最后一条是我方消息：没有卖家新回复，不该入库。"""
+    repo.account_ensure("default")
+    now_ms = int(time.time() * 1000)
+    hub = FakeMonitorHub(inbox=[{
+        "item_id": "1001", "seller_id": "9001", "nick": "小明",
+        "last_message": "在吗？", "last_sender": "1111",
+        "last_message_id": "m1", "ts": now_ms, "unread": 0,
+    }])
+    result = await Pipeline(hub=hub).monitor_replies()
+    assert result["new"] == 0
+    assert repo.chat_messages_for_item("1001") == []
 
 
 async def test_generate_suggestions_merges_sent_history(fresh_db, monkeypatch):
@@ -208,7 +265,7 @@ def test_chat_api_read_endpoints(fresh_db):
     repo.chat_message_add(item_id="1001", seller_id="9001", seller_nick="小明",
                           direction="seller", role="observed", text="在吗",
                           fingerprint="api1", state="new")
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
         health = client.get("/api/health").json()
         assert health["chat_unseen"] == 1
         convs = client.get("/api/chat/conversations").json()

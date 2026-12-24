@@ -22,11 +22,10 @@ def cmd_init(_args) -> int:
 
 def cmd_serve(args) -> int:
     init_db()
-    import uvicorn
-
     from hunter.web.app import app
+    from hunter.web.control import run_server
 
-    uvicorn.run(app, host=RUNTIME.host, port=args.port or RUNTIME.port, log_level="info")
+    run_server(app, host=RUNTIME.host, port=args.port or RUNTIME.port)
     return 0
 
 

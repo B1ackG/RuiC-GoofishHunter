@@ -15,17 +15,37 @@ def test_is_login_url_matches_passport_and_login_hosts():
     assert not _is_login_url("https://www.goofish.com/im?itemId=1&peerUserId=2")
 
 
+class _FakeWs:
+    def __init__(self):
+        self._cb = None
+
+    def on(self, event, cb):
+        if event == "framereceived":
+            self._cb = cb
+
+
 class _FakePage:
     def __init__(self, owner):
         self.owner = owner
         self.url = "about:blank"
+        self._ws_cb = None
+        self._ws = _FakeWs()
+
+    def on(self, event, cb):
+        if event == "websocket":
+            self._ws_cb = cb
 
     async def goto(self, url, **kwargs):
         self.owner.gotos.append(url)
         if self.owner.redirect_im and url.startswith("https://www.goofish.com/im"):
             self.url = "https://passport.goofish.com/mini_login.htm"
-        else:
-            self.url = url
+            return
+        self.url = url
+        # 模拟页面自己的 IM WebSocket 推来一帧 JSON
+        if self.owner.ws_payload and self._ws_cb is not None:
+            self._ws_cb(self._ws)
+            if self._ws._cb is not None:
+                self._ws._cb(json.dumps(self.owner.ws_payload))
 
     async def close(self):
         self.owner.closed += 1
@@ -82,14 +102,55 @@ class _Owner:
         self.context_kwargs = []
         self.payload = [{"nick": "小明", "seller_id": "1", "item_id": "2",
                          "last_message": "在吗", "unread": 0}]
+        self.ws_payload = None
+
+
+def _conv_frame(nick="小明", item_id="1001", seller_id="9001", text="在吗"):
+    return {
+        "body": {
+            "userConvs": [
+                {
+                    "singleChatUserConversation": {
+                        "redPoint": 1,
+                        "modifyTime": 1796960890273,
+                        "singleChatConversation": {
+                            "cid": "123@goofish",
+                            "pairFirst": f"{seller_id}@goofish",
+                            "pairSecond": "1111@goofish",
+                            "extension": {
+                                "itemId": item_id,
+                                "itemSellerId": seller_id,
+                                "extUserId": "1111",
+                                "itemTitle": "测试商品",
+                            },
+                        },
+                        "lastMessage": {
+                            "message": {
+                                "messageId": "m1",
+                                "createAt": 1796960890273,
+                                "sender": {"uid": f"{seller_id}@goofish"},
+                                "extension": {"reminderTitle": nick},
+                                "content": {"custom": {"summary": text}},
+                            }
+                        },
+                    }
+                }
+            ]
+        }
+    }
 
 
 async def test_read_im_inbox_revives_after_login_redirect():
     owner = _Owner()
+    owner.ws_payload = _conv_frame()
     hub = _hub_for_im(owner)
+    hub.im_inbox_ws_timeout = 0.3
     data = await hub.read_im_inbox("default")
     assert owner.revived == 1
     assert data[0]["nick"] == "小明"
+    assert data[0]["item_id"] == "1001"
+    assert data[0]["seller_id"] == "9001"
+    assert data[0]["last_sender"] == "9001"
     assert owner.gotos.count(IM_INBOX_URL) == 2
 
 
@@ -110,11 +171,26 @@ async def test_read_im_inbox_raises_when_revive_still_logged_out():
 
 async def test_read_im_conversation_revives_after_login_redirect():
     owner = _Owner()
-    owner.payload = [{"direction": "seller", "text": "还在吗"}]
+    owner.ws_payload = {
+        "body": {
+            "userMessageModels": [
+                {
+                    "message": {
+                        "messageId": "m9",
+                        "createAt": 1796960890043,
+                        "sender": {"uid": "9001@goofish"},
+                        "content": {"custom": {"summary": "还在吗"}},
+                    }
+                }
+            ]
+        }
+    }
     hub = _hub_for_im(owner)
+    hub.im_message_ws_timeout = 0.3
     data = await hub.read_im_conversation("default", "1001", "9001")
     assert owner.revived == 1
     assert data[0]["text"] == "还在吗"
+    assert data[0]["direction"] == "seller"
 
 
 async def test_revive_session_rebuilds_desktop_window():
@@ -137,25 +213,24 @@ async def test_revive_session_rebuilds_desktop_window():
     async def save_state(account):
         calls.append("save")
 
-    async def minimize(account, attempts=6):
-        calls.append("min")
-        return True
-
     hub.restart = restart
     hub.context = context
     hub.goto_home = goto_home
     hub.login_state = login_state
     hub.save_state = save_state
-    hub.minimize = minimize
     hub.window_alive = lambda account: False
 
     state = await hub.revive_session("default")
     assert state["logged_in"] is True
     assert calls[0] == "restart"
     assert calls[1] == ("context", {"headless": False, "minimized": True, "mobile": False})
-    assert "home" in calls and "save" in calls and "min" in calls
+    assert "home" in calls and "save" in calls
+    # 救活后切回默认无头，不把最小化桌面窗留给后续抓取
+    assert "min" not in calls
+    assert calls.count("restart") == 2
+    assert ("context", {}) in calls
 
     hub.window_alive = lambda account: True
     second = await hub.revive_session("default")
     assert second["logged_in"] is True
-    assert calls.count("restart") == 1
+    assert calls.count("restart") == 2

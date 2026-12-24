@@ -4,7 +4,7 @@
 模型只评价格、成色、卖家和实拍图，给出 ai_delta；不另给 buy/watch/skip 结论。
 一手价折扣由服务端折进同一条加减分（见 scoring/retail.py）。
 
-打开「自动复核」后，会在没有扫描、没有评分的闲时挑头部候选批量跑。
+打开「自动复核」后，会在没有扫描、没有评分的闲时逐条复核在跑关注下所有从未复核的在售商品（过期结论留手动复核）。
 输出强制 JSON、字段强校验；没配 AI 时规则分照常工作。
 """
 from __future__ import annotations
@@ -18,13 +18,15 @@ from typing import Any, Optional
 
 import httpx
 
+from hunter import httpclient
 from hunter.models import ItemDetail, MarketStats, ScoreResult, SellerInfo
 from hunter.scoring import retail, websearch
 from hunter.scoring.rules import AI_DELTA_MAX, attribute_tokens, clamp_ai_delta
 
+# v10：AI 负分校准——缺图/信息不全默认 0～-3，只有实锤矛盾或风险才给 -8 以下。
+# v9：品牌型号不再拿杂牌 p25 当价格基准，规则按一手价折扣重算价格分。
 # v8：规则属性只做初筛；AI 必须重判 attr_match，假命中/不匹配直接藏。
-PROMPT_VERSION = "hunter-adj-8"
-MIN_SCORE = 60
+PROMPT_VERSION = "hunter-adj-10"
 MAX_TOKENS = 2600
 LLM_TIMEOUT = 75
 MAX_COMPETITORS = 6
@@ -39,6 +41,7 @@ SYSTEM = """你是二手数码的老买家兼议价顾问。规则分已经算�
 不要复述规则分，也不要因为「刚上架」加减分。
 规则对商品属性只做初筛（15.6 可能被当成 16 寸、2.5K 当成 2K），你必须按标题、描述、实拍图
 逐项重判【关注属性】：实际规格对不上或初筛假命中，attr_match 填 conflict；
+刷新率高于关注值算满足（关注 144Hz、实际 165/180/240Hz 是 ok，不是 conflict），低于才算不符。
 一项都对不上填 miss。这两种系统会直接从商品库拿掉，不要只靠扣几分。
 单纯漏写、看不出写了别的值，才填 absent（漏写不是否决项，不要为漏写加减分）。
 没填关注属性则 attr_match 填 ok。
@@ -52,21 +55,30 @@ SYSTEM = """你是二手数码的老买家兼议价顾问。规则分已经算�
 不要只在文字里写价、把数字字段留空。
 一手价折扣由系统另算并折进 ai_delta，你在 ai_delta 里不要重复加减折扣。
 老机型折得深是正常折旧，新机型接近一手价才说明不划算。
+品牌型号与杂牌分开看：如果你认出品牌 + 型号（product_model 置信度 ≥0.55），价格是否划算
+看它相对同型号一手价的折扣，不要拿混着白牌/杂牌的「同规格下四分位」当基准；品牌货标价
+高于全市场 p25 很正常，不要仅凭这一点给负分或写「价格不划算」。品牌型号的折扣修正和
+品牌溢价由系统另算，不要在 ai_delta 里重复给品牌或折扣加分；只有型号造假、白牌冒充品牌、
+成色不符、卖家像商家、有硬伤时才扣分。白牌/无品牌/DIY 组装屏不算品牌，仍按杂牌行情判断。
 如果附了卖家回复，要判断对方是否正面回答了问题、有没有前后矛盾，并据此更新加减分。
 如果【本关注标准】不是「没有单独标准」，必须优先遵守其中的必须满足和一票否决。
 ai_delta 是一条总分修正，必须和文字结论同量级：summary/risks/image_findings 已经写得很差，
 就不能只给 -4、-6。服务端会裁到 -20～+12。按最严重的一条定档，多条风险就取更负的一档：
 - +8～+12：成色好过标注、实拍清楚对得上、价格明显划算、卖家像靠谱个人；
 - +3～+7：有额外把握，但不是捡漏；
-- 0：和规则分差不多，没有新信息；
-- -3～-7：只有轻度疑点（图不全、成色略虚、卖家一般），文字里也只是「建议再确认」；
-- -8～-14：明显不该聊——成色名不副实、实拍对不上、卖家像商家、价格不划算、
+- 0～-3：信息不足或没有新信息——没实拍、图看不清、关键信息没写、只是还没发现实锤；
+  缺图/漏写只列进 missing_info 去问卖家，不要当减分项，默认给 0，最多 -3；
+- -4～-7：有轻度疑点但还不是实锤（成色描述略虚、卖家画像一般、需要再确认的点较多），
+  文字里也只是「建议再确认」；
+- -8～-14：有实锤的明显不该聊——成色名不副实、实拍与描述对不上、卖家明显像商家、
+  价格相对同型号一手价明显不划算（品牌型号对照同型号一手价折扣，别拿杂牌 p25 判不划算）、
   标题/描述/图片参数互相打架（例如 1K vs 2K、尺寸对不上）；
-- -15～-20：多处风险叠加，或很可能货不对板/暗病，但还没钉死硬伤；
+- -15～-20：多处实锤风险叠加，或很可能货不对板/暗病，但还没钉死硬伤；
 - hard=true：图里或描述能确认进水/大修/有锁/非原装/货不对板。
   参数自相矛盾且能判断不是同一台机器，也算货不对板。
-只有「图看不清、关键信息缺失、还没发现实锤」才能给 0 或 -3～-7。
-已经列出多条风险、成色对不上或参数打架时，禁止用小幅负数敷衍。
+只有出现具体矛盾、实拍证据或明确风险时，才能给到 -8 及以下；只是「图看不清、关键信息缺失、
+还没发现实锤」一律 0～-3，禁止因为缺图或信息少就给 -8～-14。
+已经列出多条实锤风险、成色对不上或参数打架时，禁止用小幅负数敷衍。
 不要为了凑分给大额正分。只输出 JSON，不要任何解释文字。"""
 
 USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
@@ -102,6 +114,8 @@ USER_TEMPLATE = """请评估这条闲鱼商品，只输出严格 JSON：
 价格必须填进 retail_price；口径里写了价，数字字段就不能是 null。
 折扣率 =（一手价 − 标价）/ 一手价，只作旁证：老机型折得深正常，新机型接近一手价要警惕；
 折扣修正由系统折进 ai_delta，不要在 ai_delta 里重复加减。
+认出品牌型号时，标价高于全市场下四分位不代表不划算——样本混着白牌/杂牌；
+品牌型号按同型号一手价折扣判断，别拿杂牌 p25 压它，也别在 ai_delta 里重复加品牌/折扣分。
 
 【卖家】
 {seller_block}
@@ -402,6 +416,7 @@ def _attr_block(attributes: str, result: ScoreResult) -> str:
         f"用户要的属性（逐项核对）：{' / '.join(tokens)}\n"
         f"规则初筛 match_state={rule_state}。"
         "15.6/16.1≈16 寸、2.5K≈2K 只是初筛容差，不是终判。"
+        "刷新率高于关注值算满足（关注 144Hz、实际 165/180/240Hz 是 ok），低于才算不符。"
         "实际是 15.6 却关注 16 寸、标题 1K 描述 2K、图片规格对不上 → conflict；"
         "一项都对不上 → miss；有命中只是漏写 → absent；确实是这台 → ok。"
     )
@@ -660,6 +675,38 @@ def attr_override(payload: Optional[dict], *, stale: bool = False) -> Optional[s
     return state if state in ("conflict", "miss") else None
 
 
+BRAND_MIN_CONFIDENCE = 0.55
+_WHITE_LABEL_RE = re.compile(r"无品牌|白牌|杂牌|公模|diy|组装|山寨|通用|未知", re.IGNORECASE)
+
+
+def brand_signal(payload: Optional[dict], *, stale: bool = False) -> Optional[dict]:
+    """AI 认出的品牌型号信号：型号置信度够、且不是白牌/DIY 才算。
+
+    有可用一手价（retail_used）时带 discount_pct，规则据此按同型号折扣重算价格分；
+    没有一手价时 discount_pct 为 None，规则只给小额品牌识别加分。
+    过期、报错、低置信度、白牌都不参与，避免 AI 旧结论或杂牌冒充影响分数。
+    """
+    if stale or not payload or payload.get("error"):
+        return None
+    model = str(payload.get("product_model") or "").strip()
+    if not model or len(model) > 80 or _WHITE_LABEL_RE.search(model):
+        return None
+    confidence = retail.coerce_confidence(payload.get("product_model_confidence"))
+    if confidence < BRAND_MIN_CONFIDENCE:
+        return None
+    discount: Optional[float] = None
+    if payload.get("retail_used") and payload.get("retail_discount_pct") is not None:
+        try:
+            discount = float(payload.get("retail_discount_pct"))
+        except (TypeError, ValueError):
+            discount = None
+    return {
+        "model": model,
+        "model_confidence": round(confidence, 2),
+        "discount_pct": discount,
+    }
+
+
 def normalize_payload(parsed: dict, *, model: str,
                       price: Optional[float] = None) -> dict:
     """把模型的自由输出收敛成前端和决策层能直接用的结构。"""
@@ -751,7 +798,7 @@ async def adjudicate(
         body = build_request(model, prompt, base_url, images=images)
         url = f"{base_url}/chat/completions"
         vision_fallback = ""
-        async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+        async with httpclient.async_client(timeout=LLM_TIMEOUT) as client:
             try:
                 payload = await _post(client, url, body, headers)
             except httpx.HTTPStatusError as exc:
@@ -852,7 +899,7 @@ async def extract_retail_price(*, model_name: str, results: list[dict],
         "Authorization": f"Bearer {_api_key(settings)}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+    async with httpclient.async_client(timeout=LLM_TIMEOUT) as client:
         payload = await _post(client, f"{base_url}/chat/completions", body, headers)
     parsed = parse_json(_message_text(payload))
     if not parsed:
@@ -900,7 +947,7 @@ async def generate_criteria(*, name: str, keyword: str = "", note: str = "",
         "Authorization": f"Bearer {_api_key(settings)}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
+    async with httpclient.async_client(timeout=LLM_TIMEOUT) as client:
         payload = await _post(client, f"{base_url}/chat/completions", body, headers)
     text = _message_text(payload).strip()
     text = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()

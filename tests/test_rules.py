@@ -533,3 +533,150 @@ def test_ai_delta_merges_into_score_and_hard_caps():
     assert hard.score <= 35
     assert "AI 确认硬伤" in hard.flags
     assert "AI" not in hard.breakdown or hard.breakdown.get("AI", 0) <= 0
+
+
+# ---------------------------------------------------------------- 品牌型号基准
+def _brand_market():
+    # 同规格 p25 被白牌/杂牌拉到 219：品牌货 420 在旧规则里会被直接 -30
+    return MarketStats(count=46, median=230.0, p25=219.25, p75=300.0,
+                       minimum=150.0, maximum=500.0, basis="同规格 16寸 · 46 个样本")
+
+
+def test_brand_price_uses_retail_discount_instead_of_pooled_p25():
+    """已售品牌货 EMIO X16R：¥420 / 一手价 ¥658（折 36.2%），不该被杂牌 p25 压到 -30。"""
+    result = score_item(
+        title="便携显示器EMIO X16R 2.5K电竞屏16寸 公司福利", price=420.0,
+        market=_brand_market(), labels={"成色": "几乎全新"},
+        seller=_seller(), keyword="16寸 2k 144hz",
+        ai_brand={"model": "EMIO X16R 16英寸 2.5K 144Hz", "model_confidence": 0.75,
+                  "discount_pct": 36.2},
+    )
+    assert result.breakdown["价格"] == round((36.2 - 25.0) * 0.8, 1)
+    assert result.breakdown["价格"] > 0
+    assert "品牌" not in result.breakdown          # 一手价已折进价格分，不重复加品牌分
+    assert any("品牌型号" in reason and "一手价" in reason for reason in result.reasons)
+    assert abs(BASE_SCORE + sum(result.breakdown.values()) - result.score) <= 1
+
+
+def test_brand_price_never_lower_than_pooled_benchmark():
+    # 同一品牌货如果本来就比 p25 便宜（市场基准 +32），品牌基准较低时不往下拉
+    result = score_item(
+        title="ARZOPA G1C 16寸 2K 144Hz 便携显示器", price=150.0, market=_brand_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+        ai_brand={"model": "ARZOPA G1C", "model_confidence": 0.7, "discount_pct": 56.2},
+    )
+    assert result.breakdown["价格"] == 32.0
+    assert "取市场基准与品牌基准较高者" in " ".join(result.reasons)
+
+
+def test_brand_above_retail_stays_penalized():
+    # ARZOPA ¥600 高于一手价 ¥528：品牌基准也是 -30，不能救
+    result = score_item(
+        title="16.1寸 2k 144hz 便携屏", price=600.0, market=_brand_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+        ai_brand={"model": "ARZOPA 16.1英寸 2K 144Hz", "model_confidence": 0.55,
+                  "discount_pct": -13.6},
+    )
+    assert result.breakdown["价格"] == -30.0
+    assert "品牌" not in result.breakdown
+
+
+def test_brand_without_retail_gets_small_recognition_bonus():
+    result = score_item(
+        title="闪蛇便携显示器 15.6英寸 2K 144Hz", price=630.0,
+        market=_brand_market(), labels={"成色": "几乎全新"},
+        seller=_seller(), keyword="15.6寸 2k 144hz",
+        ai_brand={"model": "闪蛇 15.6英寸 2K 144Hz", "model_confidence": 0.55,
+                  "discount_pct": None},
+    )
+    assert result.breakdown["价格"] == -30.0
+    assert result.breakdown["品牌"] == 6
+    assert abs(BASE_SCORE + sum(result.breakdown.values()) - result.score) <= 1
+
+
+def test_brand_signal_skipped_when_spec_conflict():
+    # 规格冲突（15.6 当 16 寸卖）价格分归零、封顶 45，品牌基准不能救
+    result = score_item(
+        title="ARZOPA 15.6寸 便携显示器", price=350.0, market=_brand_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+        ai_brand={"model": "ARZOPA 15.6英寸", "model_confidence": 0.6,
+                  "discount_pct": 57.3},
+        ai_match="conflict",
+    )
+    assert result.breakdown["价格"] == 0
+    assert "品牌" not in result.breakdown
+    assert result.score <= 45
+
+
+# ---------------------------------------------------------------- 已售数据暴露的规则误判
+def test_higher_refresh_rate_counts_as_hit():
+    # 关注 144Hz，实际 165/240Hz 是更好的屏，不是规格冲突
+    result = score_item(
+        title="16寸 2K 165Hz 便携屏", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+    )
+    assert result.match_state == "ok"
+    assert "匹配" not in result.breakdown
+    assert "规格冲突" not in " ".join(result.flags)
+
+    # 低于要求才算不符
+    low = score_item(
+        title="16寸 2K 120Hz 便携屏", price=2400, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+    )
+    assert low.match_state == "conflict"
+
+
+def test_whole_machine_with_stand_or_bundle_is_not_accessory():
+    for title in (
+        "16寸144hz 2K便携屏，带支架+HDMI线+手机转接线",
+        "白色16寸便携显示器，箱说配件齐全",
+        "15.6寸便携屏，2K 144Hz，IPS屏，带支架",
+        "13.3寸1080p便携屏，带电源线和HDMI线",
+        "支架有点找不到了 2k144hz",
+    ):
+        result = score_item(
+            title=title, price=2400, market=_market(),
+            labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+        )
+        assert "疑似配件/非整机" not in result.flags, title
+        assert "非整机" not in result.breakdown, title
+
+
+def test_cheap_small_whole_monitor_not_flagged_as_accessory():
+    # 便宜小屏也是整机：写了尺寸/分辨率/刷新率就不再走低价兜底误杀
+    result = score_item(
+        title="朗宁LN15A 15.6寸便携屏 2K 144Hz", price=183.53,
+        market=_market(median=420.0, count=30),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16寸 2k 144hz",
+    )
+    assert "疑似配件/非整机" not in result.flags
+    assert "非整机" not in result.breakdown
+
+
+def test_real_accessories_still_hard_skip():
+    for title, price in (
+        ("坏屏，当配件卖了 16寸2K 144Hz便携屏", 100.0),
+        ("MINI HDMI公转标准HDMI母转接头", 8.0),
+        ("绿联Mini HDMI转HDMI线，1米", 23.0),
+        ("全新液晶玻璃显示屏21.5-34寸", 9.9),
+        ("便携屏支架 16寸2K 144Hz", 50.0),
+        ("DIY便携屏 2K 144Hz 驱动板", 60.0),
+        ("绿联Mini HDMI转HDMI线，1米，支持4K60Hz", 23.0),
+        ("绿联 Mini HDMI 转 HDMI 线，接电脑/便携屏都方便", 38.9),
+        ("2K 144Hz高刷投屏器 显卡欺骗器", 40.0),
+    ):
+        result = score_item(
+            title=title, price=price, market=_market(median=420.0, count=30),
+            labels={}, seller=_seller(), keyword="16寸 2k 144hz",
+        )
+        assert "疑似配件/非整机" in result.flags, title
+
+
+def test_price_penalty_slope_is_softer():
+    # 比 p25 高 20%：旧斜率 1.2 扣 -24，新斜率 0.8 只扣 -16
+    result = score_item(
+        title="vivo X200 Pro 16+512", price=2880, market=_market(),
+        labels={"成色": "几乎全新"}, seller=_seller(), keyword="16+512",
+    )
+    assert result.breakdown["价格"] == -16.0

@@ -37,10 +37,100 @@ BAD_PATTERNS: list[tuple[str, str, int, bool]] = [
     (r"无锁|可验机|验货宝", "", 0, False),   # 命中也不扣，占位说明这些不是风险
 ]
 
-ACCESSORY_RE = re.compile(
-    r"摄影套装|套装|包装盒|原装包装|空盒|盒子|配件|手柄|镜头盖|保护壳|手机壳|贴膜|钢化膜|"
-    r"支架|充电器|数据线|收纳|模型机|样机|展示机|零件|主板|屏幕总成|仅包装|不含手机"
+# 配件/非整机判定：既要抓住真配件，也不能把「带支架 / 箱说配件齐全 / 送钢化膜」的整机误杀。
+# 明确是配件/零件：即使标题里同时出现「屏/显示器」也照判非整机。
+ACCESSORY_HARD_RE = re.compile(
+    r"屏幕总成|液晶总成|液晶玻璃|驱动板|驱动版|主板|零件|模型机|样机|展示机|空盒|仅包装|"
+    r"仅配件|只出配件|不含手机|当配件|坏屏|屏幕坏|屏坏|废品|摄影套装|原装包装"
 )
+# 整机自带/附赠的配件词：整机语境下（带支架、箱说配件齐全、套装版）不判非整机。
+ACCESSORY_SOFT_RE = re.compile(r"套装|包装盒|盒子|配件|支架")
+# 线材/充电器/壳膜等单品配件：只要不是「带/送/含/附/赠/全套/箱说…」这种附赠语境，就判非整机。
+ACCESSORY_ITEM_RE = re.compile(
+    r"手柄|镜头盖|保护壳|手机壳|贴膜|钢化膜|充电器|数据线|收纳|转接头|转接线|转接器|"
+    r"转换线|投屏线|hdmi\s*线"
+)
+_ACCESSORY_INCLUDE_BEFORE_RE = re.compile(
+    r"(?:带|送|含|附|赠|加|另送|全套|箱说|配有|配|附送|赠送|包含|有)(?:原装|原盒|原|一套|一个|个|了|着)?\s*$"
+)
+_ACCESSORY_INCLUDE_AFTER_RE = re.compile(r"^\s*(?:齐全|完整|全|都有|均在|都在)")
+_ACCESSORY_INCLUDE_CLAUSE_RE = re.compile(
+    r"(?:带|送|含|附|赠|加|另送|全套|箱说|配有|配|附送|赠送|包含|有)"
+)
+_WHOLE_DEVICE_RE = re.compile(
+    r"便携屏|便携显示器|显示器|显示屏|顯示器|顯示屏|屏幕(?!总成)|监视器|笔记本|"
+    r"电脑|手机(?!壳)|平板|电视|投影|整机|主机|一体机|(?<!投)屏(?!幕总成|线)"
+)
+_SPEC_SIGNAL_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:寸|cm|厘米|mm)|[234]k(?![a-z])|\d{3,4}\s*p(?![a-z])|"
+    r"\d{2,3}\s*(?:hz|赫兹)",
+    re.IGNORECASE,
+)
+_RES_SIGNAL_RE = re.compile(r"[234]k(?![a-z])|\d{3,4}\s*p(?![a-z])", re.IGNORECASE)
+_HZ_SIGNAL_RE = re.compile(r"\d{2,3}\s*(?:hz|赫兹)", re.IGNORECASE)
+
+
+def _looks_like_whole_machine(text: str) -> bool:
+    """标题是否具备整机特征：写了屏/显示器等设备词 + 尺寸/分辨率/刷新率。"""
+    return bool(_WHOLE_DEVICE_RE.search(text) and _SPEC_SIGNAL_RE.search(text))
+
+
+def _in_accessory_bundle_context(text: str, start: int, end: int) -> bool:
+    """配件词是否出现在「带支架 / 箱说配件齐全 / 送钢化膜 / 带支架+HDMI线」这类附赠语境里。"""
+    before = text[max(0, start - 4):start]
+    after = text[end:end + 4]
+    if _ACCESSORY_INCLUDE_BEFORE_RE.search(before) or _ACCESSORY_INCLUDE_AFTER_RE.search(after):
+        return True
+    clause_start = max(text.rfind(sep, 0, start) for sep in "，,。.;；!！?？\n")
+    clause = text[clause_start + 1:start]
+    return bool(_ACCESSORY_INCLUDE_CLAUSE_RE.search(clause))
+
+
+def is_accessory_title(title: str) -> bool:
+    """标题是否在卖配件/零件而不是整机。
+
+    「带支架」「箱说配件齐全」「送钢化膜」是整机描述，不能因为出现配件词就 -45；
+    真配件（支架单品、转接线、驱动板、坏屏当配件）仍要拦下。
+    """
+    text = _fold_spec(title or "")
+    if not text:
+        return False
+    if ACCESSORY_HARD_RE.search(text):
+        return True
+    if re.search(r"(?:便携屏|便携显示器|显示器|屏幕)(?:专用)?支架", text):
+        return True
+    for match in ACCESSORY_ITEM_RE.finditer(text):
+        if _in_accessory_bundle_context(text, match.start(), match.end()):
+            continue
+        return True
+    whole = _looks_like_whole_machine(text)
+    spec_screen = bool(_RES_SIGNAL_RE.search(text) and _HZ_SIGNAL_RE.search(text))
+    for match in ACCESSORY_SOFT_RE.finditer(text):
+        if _in_accessory_bundle_context(text, match.start(), match.end()):
+            continue
+        if whole:
+            continue
+        if match.group(0) == "支架" and spec_screen:
+            continue
+        return True
+    return False
+
+
+def is_low_price_accessory(
+    title: str, price: Optional[float], market: Optional[MarketStats],
+) -> bool:
+    """价格远低于行情中位数的兜底判定；标题像整机时不再误杀便宜小屏。"""
+    if not market or not market.ready or price is None:
+        return False
+    # 低到不合常理（租赁占位价、配件价）即使写了整机词也不算整机
+    if price < 30.0:
+        return True
+    if price >= (market.median or 0) * 0.45:
+        return False
+    text = _fold_spec(title or "")
+    if re.search(r"\d+\s*\+\s*\d{2,4}|\d{3,4}\s*g(?![a-z0-9])", text, re.IGNORECASE):
+        return False
+    return not _looks_like_whole_machine(text)
 
 BATTERY_RE = re.compile(r"电池(?:健康|健康度|容量)?\s*[:：]?\s*(\d{2,3})\s*%")
 ACCE_RE = re.compile(r"箱说全|全套|原盒|配件齐|原装充电器|带包装")
@@ -55,11 +145,18 @@ VERDICT_SKIP = "放弃"
 # 文档见 docs/SCORING.md，测试 tests/test_rules.py::test_breakdown_reconciles_with_score。
 BASE_SCORE = 50
 
-# 价格：比同规格下四分位低 25% 吃满 +32，高 25% 吃满 -30
+# 价格：比同规格下四分位低 25% 吃满 +32，高 37.5% 吃满 -30（每高 1% 扣 0.8）
 PRICE_FULL_DISCOUNT = 25.0
 PRICE_MAX_BONUS = 32.0
 PRICE_MAX_PENALTY = -30.0
-PRICE_PENALTY_SLOPE = 1.2
+PRICE_PENALTY_SLOPE = 0.8
+
+# 品牌/型号货：AI 复核认出品牌型号后，不跟混着白牌/杂牌的 p25 硬比，
+# 改按同型号一手价折扣计分：折 25% 算中性，每多折 1% 加 0.8 分（少折同比例扣）。
+# 有可信一手价时品牌溢价已经折进价格分；没有一手价时才给小幅品牌识别加分。
+BRAND_DISCOUNT_NEUTRAL = 25.0
+BRAND_PRICE_SLOPE = 0.8
+BRAND_RECOGNIZED_BONUS = 6
 
 # 成色 / 卖家：中性值 0.5，乘一个跨度得到 ±分
 CONDITION_NEUTRAL = 0.5
@@ -111,7 +208,7 @@ VERDICT_HOLD_AT = 50
 
 # 拆分展示顺序：前端按这个顺序画条形图
 BREAKDOWN_ORDER = (
-    "价格", "成色", "卖家", "新鲜度", "竞争", "加分项", "风险", "匹配", "非整机", "AI", "封顶",
+    "价格", "成色", "卖家", "新鲜度", "竞争", "加分项", "品牌", "风险", "匹配", "非整机", "AI", "封顶",
 )
 
 
@@ -206,7 +303,9 @@ def _spec_state(haystack: str, token: str) -> Optional[str]:
     if match:
         want = int(match.group(1))
         found = [int(value) for value in _HZ_RE.findall(haystack)]
-        if want in found:
+        # 刷新率高于要求算满足（关注 144Hz，165/180/240Hz 都是这台机器）；
+        # 只有写了刷新率但都低于要求才算不符。
+        if any(value >= want for value in found):
             return "hit"
         return "conflict" if found else "absent"
 
@@ -549,6 +648,19 @@ def _finalize(raw: float, *, grade: float, match: AttributeMatch, hard: bool,
     return final, notes
 
 
+def brand_price_points(discount: Optional[float]) -> Optional[float]:
+    """品牌型号按同型号一手价折扣折算价格分（与全市场 p25 价格分取较高者）。
+
+    折 25% 中性；折 65% 吃满 +32；高于一手价约 12.5% 吃满 -30。
+    """
+    if discount is None:
+        return None
+    return max(
+        PRICE_MAX_PENALTY,
+        min(PRICE_MAX_BONUS, (float(discount) - BRAND_DISCOUNT_NEUTRAL) * BRAND_PRICE_SLOPE),
+    )
+
+
 def clamp_ai_delta(value: Optional[float], hard: bool = False) -> int:
     """AI 加减分裁到 [-20, +12]；硬伤时只保留 0 或负数，封顶交给 _finalize。"""
     if value is None:
@@ -580,11 +692,16 @@ def score_item(
     ai_delta: int = 0,
     ai_hard: bool = False,
     ai_match: Optional[str] = None,
+    ai_brand: Optional[dict] = None,
 ) -> ScoreResult:
     labels = labels or {}
     reasons: list[str] = []
     flags: list[str] = []
     breakdown: dict[str, float] = {}
+    brand = ai_brand if isinstance(ai_brand, dict) else {}
+    brand_model = str(brand.get("model") or "").strip()
+    brand_discount = brand.get("discount_pct")
+    brand_bonus = 0
 
     # 属性匹配先算：规则只做初筛；AI 复核给出 conflict/miss 时覆盖终判。
     match = apply_ai_match(match_attributes(title, keyword, desc, labels), ai_match)
@@ -611,6 +728,28 @@ def score_item(
         points = max(PRICE_MAX_PENALTY, discount * PRICE_PENALTY_SLOPE)
         breakdown["价格"] = round(points, 1)
         reasons.append(f"比下四分位高 {abs(discount):.1f}%，不是捡漏价")
+
+    # 1.1) 品牌/型号基准：AI 认出品牌型号后，不拿混着白牌/杂牌的 p25 压它；
+    #      有可信一手价就按同型号折扣重算价格分（与市场基准取较高者），否则给小额品牌识别加分。
+    if brand_model and not match.hide:
+        brand_points = brand_price_points(brand_discount)
+        if brand_points is not None:
+            if not market.ready or brand_points > breakdown["价格"]:
+                breakdown["价格"] = round(brand_points, 1)
+                reasons.append(
+                    f"AI 识别品牌型号「{brand_model}」，按同型号一手价折 {float(brand_discount):.1f}% 计分"
+                    f"（不跟杂牌下四分位比）"
+                )
+            else:
+                reasons.append(
+                    f"AI 识别品牌型号「{brand_model}」，一手价折 {float(brand_discount):.1f}%，"
+                    f"价格分取市场基准与品牌基准较高者"
+                )
+        else:
+            brand_bonus = BRAND_RECOGNIZED_BONUS
+            reasons.append(
+                f"AI 识别品牌型号「{brand_model}」，但没拿到可信一手价，按品牌识别 +{BRAND_RECOGNIZED_BONUS}"
+            )
 
     # 2) 成色
     grade, grade_name = condition_grade(labels, desc)
@@ -684,6 +823,8 @@ def score_item(
         extras += EXTRA_NON_MAINLAND
         flags.append(f"{version}")
     breakdown["加分项"] = extras
+    if brand_bonus:
+        breakdown["品牌"] = brand_bonus
 
     # 6) 风险
     haystack = (
@@ -703,10 +844,7 @@ def score_item(
         reasons.append("风险信号：" + "、".join(risk_flags))
 
     # 7) 配件 / 非整机
-    if ACCESSORY_RE.search(title) or (
-        market.ready and price is not None and price < (market.median or 0) * 0.45
-        and not re.search(r"\d+\s*[+＋]\s*\d{2,4}|\d{3,4}\s*G", title, re.IGNORECASE)
-    ):
+    if is_accessory_title(title) or is_low_price_accessory(title, price, market):
         if "疑似配件/非整机" not in flags:
             flags.append("疑似配件/非整机")
         breakdown["非整机"] = ACCESSORY_PENALTY

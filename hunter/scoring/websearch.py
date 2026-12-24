@@ -16,6 +16,8 @@ from typing import Any, Optional
 
 import httpx
 
+from hunter import httpclient
+
 DEFAULT_TIMEOUT = 12.0
 MAX_RESULTS = 8
 DEFAULT_PROVIDER = "deepseek"
@@ -139,7 +141,7 @@ async def _deepseek(query: str, key: str, limit: int,
                     settings: dict[str, str]) -> list[dict]:
     body = {"query": query.strip()[:128], "count": limit, "need_content": False}
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+    async with httpclient.async_client(timeout=DEFAULT_TIMEOUT) as client:
         response = await client.post(deepseek_search_url(settings), json=body, headers=headers)
         response.raise_for_status()
         data = response.json()
@@ -158,7 +160,7 @@ async def _bocha(query: str, key: str, limit: int) -> list[dict]:
     last_error: Optional[Exception] = None
     for url in _BOCHA_URLS:
         try:
-            async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+            async with httpclient.async_client(timeout=DEFAULT_TIMEOUT) as client:
                 response = await client.post(url, json=body, headers=headers)
                 response.raise_for_status()
                 data = response.json()
@@ -190,7 +192,7 @@ async def _tavily(query: str, key: str, limit: int) -> list[dict]:
         "language": "zh-cn",
     }
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+    async with httpclient.async_client(timeout=DEFAULT_TIMEOUT) as client:
         response = await client.post(_TAVILY_URL, json=body, headers=headers)
         response.raise_for_status()
         data = response.json()
@@ -202,7 +204,7 @@ async def _tavily(query: str, key: str, limit: int) -> list[dict]:
 async def _serper(query: str, key: str, limit: int) -> list[dict]:
     body = {"q": query, "gl": "cn", "hl": "zh-cn", "num": limit}
     headers = {"X-API-KEY": key, "Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+    async with httpclient.async_client(timeout=DEFAULT_TIMEOUT) as client:
         response = await client.post(_SERPER_URL, json=body, headers=headers)
         response.raise_for_status()
         data = response.json()

@@ -533,6 +533,30 @@ def test_adjudicate_idle_only_reviews_enabled_watches(fresh_db, monkeypatch):
     assert not (repo.score_get("skip", paused.id) or {}).get("llm")
 
 
+def test_adjudicate_idle_reviews_all_scores(fresh_db, monkeypatch):
+    """自动复核改为全部复核：低分商品也要送 AI，不再只挑 ≥60 的头部。"""
+    repo.settings_set({"llm_auto": "1"})
+    watch = repo.watch_create(Watch(name="all", keyword="vivo x200 pro",
+                                    interval_sec=300, notify=False, use_llm=True))
+    for item_id, score in (("high", 80), ("low", 30)):
+        repo.item_upsert_card(_card(item_id, 2200))
+        repo.score_upsert(item_id, watch.id, ScoreResult(
+            score=score, verdict="值得看" if score >= 60 else "放弃",
+        ))
+    calls = []
+
+    async def fake_adjudicate(**kwargs):
+        calls.append(kwargs["item"]["item_id"])
+        return {"ai_delta": 2, "confidence": 0.7}
+
+    monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)
+    monkeypatch.setattr("hunter.pipeline.llm.adjudicate", fake_adjudicate)
+    result = asyncio.run(Pipeline(hub=FakeHub()).adjudicate_idle())
+    assert result.get("queued") == 2
+    assert set(calls) == {"high", "low"}
+    assert repo.score_get("low", watch.id)["llm"]["ai_delta"] == 2
+
+
 def test_adjudicate_idle_skips_when_scanning(fresh_db, monkeypatch):
     repo.settings_set({"llm_auto": "1"})
     monkeypatch.setattr("hunter.pipeline.llm.enabled", lambda settings: True)

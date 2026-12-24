@@ -4,6 +4,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
+import sys
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from hunter import __version__, repo
+from hunter import __version__, httpclient, repo
 from hunter.config import PATHS, PROJECT_ROOT, RUNTIME
 from hunter.db import init_db
 from hunter.goofish.api import GoofishAPI
@@ -31,6 +34,7 @@ from hunter.scoring import llm
 from hunter.scoring.market import build_market
 from hunter.scoring.rules import attribute_tokens, attributes_hit, search_text
 from hunter.web import control
+from hunter.web.access import AccessControl, LOCAL
 
 HUB = BrowserHub()
 PIPELINE = Pipeline(HUB)
@@ -38,23 +42,74 @@ SCHEDULER = Scheduler(PIPELINE)
 LOGIN_TASKS: dict[str, asyncio.Task] = {}
 
 
+def port_is_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        return sock.connect_ex((host, int(port))) == 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+async def start_scheduler_when_listening(*, timeout: float | None = None) -> None:
+    """等 HTTP 真正开始听端口，再启动扫描。pytest 下不等，避免 TestClient 卡住。"""
+    wait = 0.0 if "pytest" in sys.modules and timeout is None else (
+        8.0 if timeout is None else timeout
+    )
+    if wait > 0:
+        host = RUNTIME.host or "127.0.0.1"
+        port = int(RUNTIME.port)
+        deadline = time.monotonic() + wait
+        opened = False
+        while time.monotonic() < deadline:
+            if await asyncio.to_thread(port_is_open, host, port):
+                opened = True
+                break
+            await asyncio.sleep(0.05)
+        if not opened:
+            BUS.emit("warn", f"网页端口 {port} 还没监听，调度器先启动；页面打不开请重启服务")
+    await SCHEDULER.start()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if RUNTIME.host.lower() not in LOCAL and len(os.getenv("HUNTER_WEB_PASSWORD", "")) < 16:
+        raise RuntimeError("远程监听需要至少 16 位 HUNTER_WEB_PASSWORD")
     init_db()
     PATHS.ensure()
+    # 提前把共享 SSLContext 建好，避免第一次 AI 复核/下载图片时在事件循环里同步加载证书卡住网页
+    await asyncio.to_thread(httpclient.shared_ssl_context)
     interrupted = repo.runs_mark_interrupted()
     # 上次退出时的风控冷却落过库：只恢复还没过期的，过期了不加时
     repo.restore_runtime_cooldowns(HUB.start_cooldown)
-    await SCHEDULER.start()
     BUS.emit("info", f"闲鱼猎手启动，数据目录 {PATHS.data}")
     if interrupted:
         BUS.emit("warn", f"上次退出时还有 {interrupted} 轮扫描没跑完，已标成中断")
+    # uvicorn 0.54 先跑 lifespan 再 bind。调度器若在 yield 前启动，Windows 上
+    # Playwright 会和 create_server 抢 Proactor，结果进程活着、3000 却拒绝连接。
+    boot = asyncio.create_task(start_scheduler_when_listening(), name="hunter-http-ready")
     yield
+    boot.cancel()
+    try:
+        await boot
+    except asyncio.CancelledError:
+        pass
     await SCHEDULER.stop()
     await HUB.close()
 
 
 app = FastAPI(title="闲鱼猎手", version=__version__, lifespan=lifespan)
+app.add_middleware(AccessControl)
+PRIVATE_URLS = ("wecom_url", "webhook_url", "bark_url", "ntfy_url")
+
+
+def check_account_name(name: str) -> None:
+    if (not name or len(name) > 80 or name.strip(". ") != name
+            or not all(c.isalnum() or c in "-_. " for c in name)
+            or Path(name).is_reserved()):
+        raise HTTPException(400, "账号名称无效")
 
 
 # --------------------------------------------------------------------------- 入参
@@ -168,7 +223,7 @@ async def health():
 @app.post("/api/system/restart")
 async def restart_service(request: Request):
     """关掉当前进程并拉起新的 serve，用来加载刚改过的 Python 代码。"""
-    port = request.url.port or RUNTIME.port
+    port = (request.scope.get("server") or (None, None))[1] or RUNTIME.port
     if control.mark_restarting():
         BUS.emit("warn", "正在重启服务，大约两秒后回来")
         asyncio.create_task(control.perform_restart(port=int(port)))
@@ -176,7 +231,7 @@ async def restart_service(request: Request):
 
 
 @app.get("/api/overview")
-async def overview():
+def overview():
     stats = repo.overview_stats()
     stats["trend"] = repo.price_trend(days=14)
     stats["top"] = repo.items_list(min_score=0, limit=6, order="score")
@@ -185,12 +240,13 @@ async def overview():
 
 # --------------------------------------------------------------------------- 关注
 @app.get("/api/watches")
-async def list_watches():
+def list_watches():
     watches = []
+    recent = repo.runs_list(50)
     for watch in repo.watch_list():
         data = watch.__dict__.copy()
         data["item_count"] = repo.items_count(watch.id, include_gone=False)
-        runs = [run for run in repo.runs_list(50) if run["watch_id"] == watch.id]
+        runs = [run for run in recent if run["watch_id"] == watch.id]
         data["last_run"] = runs[0] if runs else None
         watches.append(data)
     return watches
@@ -269,7 +325,7 @@ async def delete_watch(watch_id: int):
 
 
 @app.get("/api/watches/{watch_id}/items/summary")
-async def watch_items_summary(watch_id: int):
+def watch_items_summary(watch_id: int):
     if repo.watch_get(watch_id) is None:
         raise HTTPException(404, "关注不存在")
     return repo.watch_items_summary(watch_id)
@@ -303,7 +359,7 @@ async def run_watch(watch_id: int):
 
 # --------------------------------------------------------------------------- 商品
 @app.get("/api/items")
-async def list_items(
+def list_items(
     watch_id: Optional[int] = None,
     min_score: int = 0,
     search: str = "",
@@ -368,7 +424,7 @@ async def recheck_items(limit: Optional[int] = Query(default=None, ge=1, le=200)
 
 
 @app.get("/api/items/{item_id}")
-async def get_item(item_id: str, watch_id: Optional[int] = None):
+def get_item(item_id: str, watch_id: Optional[int] = None):
     item = repo.item_get(item_id)
     if item is None:
         raise HTTPException(404, "商品不存在")
@@ -475,6 +531,8 @@ async def item_followup(item_id: str, payload: FollowupIn):
 
 CONTACT_STATUS = {
     "disabled": 403,
+    "invalid": 400,
+    "blocked": 409,
     "busy": 409,
     "item_missing": 404,
     "no_seller": 400,
@@ -507,20 +565,20 @@ async def item_contact(item_id: str, payload: ContactIn):
 
 # --------------------------------------------------------------------------- 会话（监听 + AI 建议）
 @app.get("/api/chat/conversations")
-async def chat_conversations(limit: int = Query(default=50, ge=1, le=200)):
+def chat_conversations(limit: int = Query(default=50, ge=1, le=200)):
     rows = repo.chat_conversations(limit=limit)
     return {
         "items": rows,
         "unseen": repo.chat_unseen_count(),
         "monitor_enabled": repo.settings_get("chat_monitor_enabled", "1") == "1",
-        "auto_suggest": repo.settings_get("chat_auto_reply_enabled", "0") == "1",
+        "auto_suggest": repo.settings_get("chat_auto_reply_enabled", "1") == "1",
         "contact_enabled": repo.settings_get("contact_enabled", "0") == "1",
         "auto_send_enabled": repo.settings_get("chat_auto_send_enabled", "0") == "1",
     }
 
 
 @app.get("/api/chat/messages")
-async def chat_messages(item_id: str = Query(min_length=1), limit: int = Query(default=60, ge=1, le=200)):
+def chat_messages(item_id: str = Query(min_length=1), limit: int = Query(default=60, ge=1, le=200)):
     item = repo.item_get(item_id)
     if item is None:
         raise HTTPException(404, "商品不存在")
@@ -619,7 +677,7 @@ async def get_seller(seller_id: str):
 
 
 @app.get("/api/runs")
-async def list_runs(limit: int = 30):
+def list_runs(limit: int = 30):
     return repo.runs_list(limit)
 
 
@@ -641,6 +699,7 @@ async def list_accounts():
 
 @app.post("/api/accounts/{name}/login")
 async def start_login(name: str):
+    check_account_name(name)
     repo.account_ensure(name)
     old = LOGIN_TASKS.get(name)
     if old and not old.done():
@@ -673,6 +732,7 @@ async def start_login(name: str):
 
 @app.get("/api/accounts/{name}/status")
 async def login_status(name: str):
+    check_account_name(name)
     task = LOGIN_TASKS.get(name)
     if task and not task.done():
         return {"pending": True, "detail": "等待扫码"}
@@ -682,6 +742,7 @@ async def login_status(name: str):
 
 @app.post("/api/accounts/{name}/import")
 async def import_login(name: str, payload: dict):
+    check_account_name(name)
     path = payload.get("path") or ""
     if not Path(path).expanduser().exists():
         raise HTTPException(400, "登录态文件不存在")
@@ -733,8 +794,11 @@ async def preview(payload: WatchIn):
 
 
 @app.get("/api/settings")
-async def get_settings():
+def get_settings():
     values = repo.settings_all()
+    for key in PRIVATE_URLS:
+        if values.get(key):
+            values[key] = "••••••"
     has_key = bool(values.get("llm_api_key"))
     values.pop("llm_api_key", None)
     has_tg = bool(values.get("telegram_token"))
@@ -746,10 +810,17 @@ async def get_settings():
 
 
 @app.put("/api/settings")
-async def put_settings(payload: SettingsIn):
-    values = {k: v for k, v in payload.values.items() if v is not None}
+def put_settings(payload: SettingsIn):
+    from hunter.db import DEFAULT_SETTINGS
+
+    values = {k: v for k, v in payload.values.items() if v is not None and k in DEFAULT_SETTINGS}
+    if any(not isinstance(v, (str, int, float)) for v in values.values()):
+        raise HTTPException(400, "设置值必须是字符串或数字")
     for key in ("llm_api_key", "telegram_token", "search_api_key"):
         if key in values and values[key] in {"", "••••••"}:
+            values.pop(key)
+    for key in PRIVATE_URLS:
+        if values.get(key) == "••••••":
             values.pop(key)
     repo.settings_set(values)
     return {"ok": True}
@@ -793,7 +864,11 @@ if DIST.exists():
 
     @app.get("/{full_path:path}")
     async def spa(full_path: str):
-        candidate = DIST / full_path
+        if any(c in full_path for c in ("\\", ":", "\x00")) or ".." in full_path.split("/"):
+            raise HTTPException(404)
+        candidate = (DIST / full_path).resolve()
+        if not candidate.is_relative_to(DIST.resolve()):
+            raise HTTPException(404)
         if full_path and candidate.is_file():
             return FileResponse(candidate)
         return FileResponse(DIST / "index.html")
@@ -807,7 +882,7 @@ else:
 
 
 def serve() -> None:
-    import uvicorn
+    from hunter.web.control import run_server
 
     init_db()
-    uvicorn.run(app, host=RUNTIME.host, port=RUNTIME.port, log_level="info")
+    run_server(app, host=RUNTIME.host, port=RUNTIME.port)

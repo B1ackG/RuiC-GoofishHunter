@@ -3,7 +3,7 @@
 同时负责三条独立循环：
 - 会话监听（只读，默认开）：周期抓 IM，识别卖家新回复；需要时生成 AI 建议草稿。
 - 自动发送开场白（写操作，默认关）：周期筛选高分商品，用 AI 生成并发送。
-- 闲时 AI 复核（默认关）：没有扫描、没有评分时，才挑头部候选送给大模型。
+- 闲时 AI 复核（默认关）：没有扫描、没有评分时，逐条复核在跑关注下所有从未复核的在售商品（过期结论留手动复核）。
 
 监听/发送复用 Pipeline 的互斥守卫，不能和扫描抢浏览器；闲时复核在扫描开始时让路。
 """
@@ -26,6 +26,7 @@ class Scheduler:
         self._task: Optional[asyncio.Task] = None
         self._monitor_task: Optional[asyncio.Task] = None
         self._auto_send_task: Optional[asyncio.Task] = None
+        self._alert_task: Optional[asyncio.Task] = None
         self._llm_task: Optional[asyncio.Task] = None
         self._running = False
         self._active: set[int] = set()
@@ -37,12 +38,13 @@ class Scheduler:
         self._task = asyncio.create_task(self._loop(), name="hunter-scheduler")
         self._monitor_task = asyncio.create_task(self._monitor_loop(), name="hunter-monitor")
         self._auto_send_task = asyncio.create_task(self._auto_send_loop(), name="hunter-auto-send")
+        self._alert_task = asyncio.create_task(self._alert_loop(), name="hunter-alerts")
         self._llm_task = asyncio.create_task(self._llm_loop(), name="hunter-idle-llm")
         BUS.emit("info", "调度器已启动")
 
     async def stop(self) -> None:
         self._running = False
-        tasks = [t for t in (self._task, self._monitor_task, self._auto_send_task, self._llm_task) if t]
+        tasks = [t for t in (self._task, self._monitor_task, self._auto_send_task, self._llm_task, self._alert_task) if t]
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -55,7 +57,7 @@ class Scheduler:
     async def _loop(self) -> None:
         while self._running:
             try:
-                due = [watch for watch in repo.watches_due() if watch.id not in self._active]
+                due = [watch for watch in await asyncio.to_thread(repo.watches_due) if watch.id not in self._active]
                 for watch in due:
                     if watch.id is None:
                         continue
@@ -69,29 +71,35 @@ class Scheduler:
                 BUS.emit("warn", f"调度器异常：{exc}")
                 await asyncio.sleep(30)
 
+    async def _alert_loop(self) -> None:
+        while self._running:
+            try:
+                await self.pipeline.retry_alerts()
+            except Exception as exc:
+                BUS.emit("warn", f"通知重试异常：{type(exc).__name__}")
+            await asyncio.sleep(15)
+
     async def _monitor_loop(self) -> None:
         """只读监听：默认开，但真正抓取前再读一次开关。"""
         # 启动后缓 30 秒，避免和账号初始化/首轮扫描抢会话
         await asyncio.sleep(30)
         while self._running:
             try:
-                settings = repo.settings_all()
+                settings = await asyncio.to_thread(repo.settings_all)
                 if settings.get("chat_monitor_enabled", "1") != "1":
                     await asyncio.sleep(60)
                     continue
                 interval = max(60, self._int(settings.get("chat_monitor_interval_sec"), 300))
                 result = await self.pipeline.monitor_replies()
                 if not result.get("skipped") and result.get("new"):
-                    # AI 建议默认关；用户显式开启后才生成
-                    if settings.get("chat_auto_reply_enabled", "0") == "1":
+                    # AI 建议默认开；用户关掉后才不生成
+                    if settings.get("chat_auto_reply_enabled", "1") == "1":
                         await self.pipeline.generate_suggestions()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 BUS.emit("warn", f"会话监听循环异常：{exc}")
-            # 在周期末尾等，避免 busy/cooldown 时高频重试
-            settings = repo.settings_all()
-            interval = max(60, self._int(settings.get("chat_monitor_interval_sec"), 300))
+                interval = 60
             await asyncio.sleep(interval)
 
     async def _auto_send_loop(self) -> None:
@@ -99,7 +107,7 @@ class Scheduler:
         await asyncio.sleep(60)
         while self._running:
             try:
-                settings = repo.settings_all()
+                settings = await asyncio.to_thread(repo.settings_all)
                 if settings.get("chat_auto_send_enabled", "0") != "1":
                     await asyncio.sleep(60)
                     continue
@@ -112,16 +120,15 @@ class Scheduler:
                 raise
             except Exception as exc:  # noqa: BLE001
                 BUS.emit("warn", f"自动发送循环异常：{exc}")
-            settings = repo.settings_all()
-            interval = max(60, self._int(settings.get("chat_auto_send_interval_sec"), 300))
+                interval = 60
             await asyncio.sleep(interval)
 
     async def _llm_loop(self) -> None:
-        """闲时复核：扫描/评分一停就挑头部候选；忙着就短睡，别和采集抢时间。"""
+        """闲时复核：扫描/评分一停就把在跑关注下所有从未复核的商品逐条复核；忙着就短睡，别和采集抢时间。"""
         await asyncio.sleep(25)
         while self._running:
             try:
-                settings = repo.settings_all()
+                settings = await asyncio.to_thread(repo.settings_all)
                 if settings.get("llm_auto", "0") != "1":
                     await asyncio.sleep(30)
                     continue

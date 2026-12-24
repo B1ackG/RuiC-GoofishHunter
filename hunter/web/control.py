@@ -52,6 +52,31 @@ def serve_argv(port: int) -> list[str]:
     return [sys.executable, "-u", "-m", "hunter", "serve", "--port", str(int(port))]
 
 
+def run_server(app, *, host: str, port: int) -> None:
+    """先占端口再进 lifespan，避免 Windows 上 Playwright 抢在 uvicorn bind 前面。"""
+    import uvicorn
+    from uvicorn.config import STARTUP_FAILURE
+
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=int(port),
+        log_level="info",
+        http="h11" if sys.platform == "win32" else "auto",
+    )
+    sock = config.bind_socket()
+    # uvicorn 会把监听 socket 标成可继承；这里改回不可继承，避免重启时
+    # 帮手进程 / 新进程 / Playwright 子进程继承旧 socket，导致端口被幽灵监听占住。
+    sock.set_inheritable(False)
+    server = uvicorn.Server(config)
+    try:
+        server.run(sockets=[sock])
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        sys.exit(STARTUP_FAILURE)
+
+
 def spawn_successor(port: Optional[int] = None) -> object:
     """起一个短命帮手：等旧进程释放端口后再 exec 新的 serve。"""
     listen = int(port or RUNTIME.port)
@@ -66,6 +91,8 @@ def spawn_successor(port: Optional[int] = None) -> object:
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
         no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         kwargs["creationflags"] = flags | no_window
+        # 保持 close_fds=False：venv 的 python.exe 转发器依赖继承标准句柄；
+        # 监听 socket 已在 run_server 里设为不可继承，不会再被带进子进程。
         kwargs["close_fds"] = False
     else:
         kwargs["start_new_session"] = True

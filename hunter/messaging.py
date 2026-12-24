@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 import httpx
 
+from hunter import httpclient
 from hunter.scoring import llm
 
 # 话术上限，比 contact_max_len 更严一点，留出人工编辑空间
@@ -145,7 +146,7 @@ async def _ask(prompt: str, settings: dict[str, str], *, max_tokens: int = 500) 
         "Content-Type": "application/json",
     }
     try:
-        async with httpx.AsyncClient(timeout=llm.LLM_TIMEOUT) as client:
+        async with httpclient.async_client(timeout=llm.LLM_TIMEOUT) as client:
             payload = await llm._post(client, f"{base_url}/chat/completions", body, headers)
         return llm._message_text(payload) or None
     except Exception:  # noqa: BLE001 - 话术失败不阻断

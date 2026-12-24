@@ -47,8 +47,8 @@ async def interactive_login(
             if (await hub.login_state(account))["logged_in"]:
                 path = await hub.save_state(account)
                 BUS.emit("ok", f"登录成功，登录态已保存到 {path.name}", account=account)
-                # 登完把窗口收进 Dock，回到后台跑
-                await hub.minimize(account)
+                # 登完关掉可见窗，回到默认无头/后台，避免后续抓取把虚拟桌面拽回来
+                await hub.return_to_background(account)
                 return {"ok": True, "state": str(path)}
         await asyncio.sleep(poll)
         waited += poll

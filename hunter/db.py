@@ -260,6 +260,23 @@ CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
 -- SQLite 的唯一索引允许多个 NULL，所以不用部分索引
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_req ON messages(request_id);
 
+-- 只存去重和额度所需信息，清理聊天内容时保留。
+CREATE TABLE IF NOT EXISTS send_ledger (
+    request_id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ledger_item ON send_ledger(item_id);
+CREATE INDEX IF NOT EXISTS ledger_time ON send_ledger(created_at);
+CREATE TRIGGER IF NOT EXISTS record_send AFTER INSERT ON messages
+BEGIN
+    INSERT INTO send_ledger VALUES (
+        COALESCE(NEW.request_id, 'legacy:' || NEW.id), NEW.item_id, NEW.status, NEW.created_at
+    ) ON CONFLICT(request_id) DO UPDATE SET status=excluded.status
+      WHERE send_ledger.status='pending' AND send_ledger.item_id=excluded.item_id;
+END;
+
 -- 会话消息：监听到的卖家回复 + AI 生成的回复建议草稿。
 -- 这是「读」的产物，只有 suggestion 被人工采纳时才会走 messages 表真正发送。
 -- fingerprint 用于去重：同一条对方消息只入库一次，避免每轮监听重复提醒。
@@ -295,11 +312,11 @@ DEFAULT_SETTINGS = {
     "wecom_url": "",
     "quiet_hours": "23:30-08:00",   # 静默时段，只收不发（日报除外）
     "llm_enabled": "1",
-    "llm_auto": "0",                # 0=纯手动（详情里单条复核），1=闲时自动复核头部候选
+    "llm_auto": "0",                # 0=纯手动（详情里单条复核），1=闲时自动复核全部未复核商品（过期结论留手动）
     "llm_base_url": "https://api.deepseek.com",
     "llm_model": "deepseek-flash",
     "llm_api_key": "",
-    "llm_top_n": "8",               # 每次闲时最多让 LLM 复核前 N 个
+    "llm_top_n": "8",               # 每次闲时最多让 LLM 复核 N 个（全部复核按批排队）
     "llm_competitor_n": "6",        # prompt 里带几条同规格竞品（1-8）
     "llm_vision_enabled": "1",      # 是否把商品实拍图一起发给多模态模型
     "llm_max_images": "3",          # 每次最多带几张图（0-5）
@@ -416,6 +433,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
             DROP TABLE alerts_legacy;
             """
         )
+
+    _add_columns(conn, "alerts", {
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
+        "due_at": "TEXT",
+        "failed_channels": "TEXT NOT NULL DEFAULT ''",
+    })
+    conn.execute("CREATE INDEX IF NOT EXISTS alerts_due ON alerts(due_at) WHERE ok=0")
 
     # 在售状态复核（v0.2）：老库里 items 没有这几列，补上之后默认都算「在售」。
     _add_columns(
@@ -630,6 +654,10 @@ def init_db() -> None:
                 "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value)
             )
         _migrate_search_provider(conn)
+        if not conn.execute("SELECT 1 FROM settings WHERE key='ledger_backfill_v1'").fetchone():
+            conn.execute("""INSERT OR IGNORE INTO send_ledger
+                SELECT COALESCE(request_id, 'legacy:' || id), item_id, status, created_at FROM messages""")
+            conn.execute("INSERT OR IGNORE INTO settings VALUES ('ledger_backfill_v1','1')")
         # 预算只关心今天，留两周足够排查「上周三为什么被风控」
         conn.execute(
             "DELETE FROM page_access WHERE day < date('now', '-14 day')"

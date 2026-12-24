@@ -6,7 +6,7 @@ from hunter.models import ItemCard, MarketStats, ScoreResult, Watch
 from hunter.scoring import llm
 from hunter.web.app import PIPELINE, app
 
-client = TestClient(app)  # 不进上下文管理器：避免触发 lifespan 的调度器
+client = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))  # 不进上下文管理器：避免触发 lifespan 的调度器
 
 
 def _watch():

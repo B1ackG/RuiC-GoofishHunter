@@ -32,12 +32,14 @@ def settings_get(key: str, default: str = "") -> str:
 
 def settings_set(values: dict[str, Any]) -> None:
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         for key, value in values.items():
             conn.execute(
                 "INSERT INTO settings(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, "" if value is None else str(value)),
             )
+        conn.execute("COMMIT")
 
 
 # --------------------------------------------------------------------------- 账号
@@ -1028,6 +1030,7 @@ def market_prices(watch_id: int, days: int = 30) -> list[tuple[float, str]]:
 
     已售/下架的商品不进基准：它们的成交价会把在售行情整体拉低。
     商品属性没全中、或命中备注排除词的也不进：配件/跑偏结果会把中位价拉低。
+    AI 终判 conflict/miss 的也不进：初筛假命中（15.6≈16 寸）不能去拉低/拉高下四分位。
     """
     since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
     with db() as conn:
@@ -1038,16 +1041,20 @@ def market_prices(watch_id: int, days: int = 30) -> list[tuple[float, str]]:
         note = (watch_row["note"] if watch_row else "") or ""
         rows = conn.execute(
             """SELECT i.price AS price, i.spec_key AS spec_key, i.title AS title,
-                      i.desc AS desc, i.labels_json AS labels_json
+                      i.desc AS desc, i.labels_json AS labels_json,
+                      s.match_state AS match_state
                FROM items i
+               LEFT JOIN scores s ON s.item_id = i.item_id AND s.watch_id = ?
                WHERE i.price IS NOT NULL AND i.sold_at IS NULL AND i.item_id IN (
                    SELECT item_id FROM snapshots WHERE watch_id = ? AND seen_at >= ?
                )
                GROUP BY i.item_id""",
-            (watch_id, since),
+            (watch_id, watch_id, since),
         ).fetchall()
     out: list[tuple[float, str]] = []
     for row in rows:
+        if (row["match_state"] or "ok") in ("conflict", "miss"):
+            continue
         try:
             labels = json.loads(row["labels_json"] or "{}")
         except (TypeError, json.JSONDecodeError):
@@ -1366,10 +1373,21 @@ def score_best_for_item(item_id: str) -> Optional[dict]:
     return _decode_item(row) if row else None
 
 
-def scores_pending_llm(watch_id: int, min_score: int = 60, limit: int = 8) -> list[dict]:
-    """本关注下已过线、但没有成功加减分或复核已过期的分数；过期的优先补。
+# 复核失败的条目冷却一段时间再重试，避免每个闲时循环都拿同一个报错反复烧 token
+LLM_ERROR_RETRY_MINUTES = 10
 
+
+def _llm_retry_cutoff() -> str:
+    return (datetime.now() - timedelta(minutes=LLM_ERROR_RETRY_MINUTES)).isoformat(timespec="seconds")
+
+
+def scores_pending_llm(watch_id: int, min_score: int = 0, limit: int = 8) -> list[dict]:
+    """本关注下从未有过成功 AI 结论的分数；只复核新商品和上次报错的。
+
+    默认 min_score=0 即所有未复核商品都排进来；传 min_score 可只挑过线的。
     已售/下架、以及规格写错/全未命中的商品不再浪费 AI 复核。
+    结论过期（llm_stale=1）的商品不自动重跑，留给用户手动复核。
+    报错的条目冷却 10 分钟再重试。
     """
     sql = """
         SELECT sc.item_id, sc.watch_id, sc.score, sc.verdict, sc.market_median, sc.market_p25,
@@ -1383,22 +1401,34 @@ def scores_pending_llm(watch_id: int, min_score: int = 60, limit: int = 8) -> li
           AND i.sold_at IS NULL
           AND sc.score >= ?
           AND COALESCE(sc.match_state, 'ok') NOT IN ('conflict', 'miss')
-          AND (json_extract(sc.llm_json, '$.ai_delta') IS NULL OR sc.llm_stale = 1)
-        ORDER BY sc.llm_stale DESC, sc.score DESC
+          AND json_extract(sc.llm_json, '$.ai_delta') IS NULL
+          AND (
+            COALESCE(sc.llm_stale, 0) = 0
+            OR COALESCE(sc.llm_error, '') <> ''
+            OR COALESCE(json_extract(sc.llm_json, '$.error'), '') <> ''
+          )
+          AND (
+            (COALESCE(sc.llm_error, '') = ''
+             AND COALESCE(json_extract(sc.llm_json, '$.error'), '') = '')
+            OR sc.llm_at IS NULL OR sc.llm_at <= ?
+          )
+        ORDER BY sc.score DESC
         LIMIT ?
     """
     with db() as conn:
-        rows = conn.execute(sql, (watch_id, min_score, limit)).fetchall()
+        rows = conn.execute(sql, (watch_id, min_score, _llm_retry_cutoff(), limit)).fetchall()
     return [_decode_item(row) for row in rows]
 
 
 def scores_pending_llm_all(
-    min_score: int = 60,
+    min_score: int = 0,
     limit: int = 8,
     watch_ids: Optional[list[int]] = None,
 ) -> list[dict]:
-    """在跑（已启用）且开了 AI 的关注里，闲时要复核的头部候选。过期优先，再按分数。
+    """在跑（已启用）且开了 AI 的关注里，闲时要复核的候选。按分数从高到低。
 
+    默认 min_score=0：不再只挑高分头部，所有从未复核的在售商品都排队（全部复核）。
+    结论过期（llm_stale=1）的不自动重跑，留给用户手动复核。
     `watch_ids` 为空列表表示一个在跑的关注都没有，直接不挑。
     传入具体 id 时只在这些关注里挑，暂停的关注不会进候选。
     """
@@ -1418,13 +1448,23 @@ def scores_pending_llm_all(
           AND w.use_llm = 1
           AND sc.score >= ?
           AND COALESCE(sc.match_state, 'ok') NOT IN ('conflict', 'miss')
-          AND (json_extract(sc.llm_json, '$.ai_delta') IS NULL OR sc.llm_stale = 1)
+          AND json_extract(sc.llm_json, '$.ai_delta') IS NULL
+          AND (
+            COALESCE(sc.llm_stale, 0) = 0
+            OR COALESCE(sc.llm_error, '') <> ''
+            OR COALESCE(json_extract(sc.llm_json, '$.error'), '') <> ''
+          )
+          AND (
+            (COALESCE(sc.llm_error, '') = ''
+             AND COALESCE(json_extract(sc.llm_json, '$.error'), '') = '')
+            OR sc.llm_at IS NULL OR sc.llm_at <= ?
+          )
     """
-    params: list[Any] = [min_score]
+    params: list[Any] = [min_score, _llm_retry_cutoff()]
     if watch_ids:
         sql += f" AND sc.watch_id IN ({','.join('?' * len(watch_ids))})"
         params.extend(int(wid) for wid in watch_ids)
-    sql += " ORDER BY sc.llm_stale DESC, sc.score DESC LIMIT ?"
+    sql += " ORDER BY sc.score DESC LIMIT ?"
     params.append(limit)
     with db() as conn:
         rows = conn.execute(sql, params).fetchall()
@@ -1701,6 +1741,81 @@ def chat_messages_for_item(item_id: str, limit: int = 50) -> list[dict]:
     return [_decode_chat(row) for row in rows]
 
 
+def chat_observed_exists(item_id: str, seller_id: str = "") -> bool:
+    """这个会话以前有没有监听到过卖家消息（用来区分「首次建基线」和「真新回复」）。"""
+    sql = "SELECT 1 FROM chat_messages WHERE role = 'observed' AND item_id = ?"
+    args: list = [item_id]
+    if seller_id:
+        sql += " AND seller_id = ?"
+        args.append(seller_id)
+    sql += " LIMIT 1"
+    with db() as conn:
+        return conn.execute(sql, args).fetchone() is not None
+
+
+def item_has_sent_message(item_id: str) -> bool:
+    """这个商品我们有没有成功发过消息（发过就说明会话是我们主动开的）。"""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM messages WHERE item_id = ? AND status = 'sent' LIMIT 1",
+            (item_id,),
+        ).fetchone()
+    return row is not None
+
+
+def chat_last_observed_ts(item_id: str, seller_id: str = "") -> int:
+    """最近一条已监听消息的时间戳（毫秒），存在 raw.ts 里；没有则 0。"""
+    sql = ("SELECT raw_json FROM chat_messages WHERE role = 'observed' AND item_id = ?")
+    args: list = [item_id]
+    if seller_id:
+        sql += " AND seller_id = ?"
+        args.append(seller_id)
+    sql += " ORDER BY id DESC LIMIT 20"
+    latest = 0
+    with db() as conn:
+        for row in conn.execute(sql, args).fetchall():
+            raw = row["raw_json"] if row is not None else None
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(data, dict):
+                try:
+                    latest = max(latest, int(data.get("ts") or 0))
+                except (TypeError, ValueError):
+                    continue
+    return latest
+
+
+def chat_monitor_candidates(limit: int = 10) -> list[dict]:
+    """会话列表抓不到时的降级候选：本地库里「有来往」的商品会话。
+
+    只挑我们发过消息或已经有会话历史的商品——没来往的商品不该每轮都去翻。
+    """
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT i.item_id, i.seller_id, i.seller_nick, i.title,
+                       COALESCE(
+                           (SELECT MAX(m.created_at) FROM messages m WHERE m.item_id = i.item_id),
+                           (SELECT MAX(cm.created_at) FROM chat_messages cm WHERE cm.item_id = i.item_id),
+                           i.last_seen_at
+                       ) AS last_at
+                FROM items i
+                WHERE i.seller_id GLOB '[0-9]*'
+                  AND i.seller_id <> ''
+                  AND (
+                      EXISTS (SELECT 1 FROM messages m WHERE m.item_id = i.item_id)
+                      OR EXISTS (SELECT 1 FROM chat_messages cm WHERE cm.item_id = i.item_id)
+                  )
+                ORDER BY last_at DESC
+                LIMIT ?""",
+            (max(1, limit),),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def chat_pending_observed(limit: int = 50) -> list[dict]:
     """待生成建议的新消息：卖家方向、observed、state=new。给 AI 建议循环用。"""
     with db() as conn:
@@ -1811,39 +1926,78 @@ def chat_unseen_count() -> int:
     return int(row["n"]) if row else 0
 
 
+_AUTO_ELIGIBLE = """
+    FROM items i JOIN scores s ON s.item_id=i.item_id
+    JOIN watches w ON w.id=s.watch_id
+    WHERE w.enabled=1 AND i.sold_at IS NULL
+      AND i.seller_id != '' AND i.seller_id NOT GLOB '*[^0-9]*'
+      AND s.score >= ? AND COALESCE(s.match_state,'ok') NOT IN ('conflict','miss')
+      AND s.llm_stale=0
+      AND datetime(i.last_seen_at) >= datetime('now','localtime','-1 day')
+      AND datetime(s.scored_at) >= datetime('now','localtime','-1 day')
+"""
+_AUTO_USED = """SELECT COUNT(*) FROM send_ledger
+    WHERE request_id LIKE 'auto:%' AND created_at >= ?
+    AND status IN ('sent','unconfirmed','pending')"""
+
+
 def auto_send_candidates(min_score: int, limit: int) -> list[dict]:
-    """挑自动发送候选：高分、在售、有数字卖家 ID、从没发过消息。"""
     with db() as conn:
         rows = conn.execute(
-            """SELECT i.item_id, i.title, i.price, i.seller_id, i.seller_nick, i.desc,
-                       i.labels_json, s.score, s.llm_json
-                FROM items i
-                JOIN scores s ON s.rowid = (
-                    SELECT s2.rowid FROM scores s2 WHERE s2.item_id = i.item_id
-                    ORDER BY s2.score DESC LIMIT 1
-                )
-                WHERE i.sold_at IS NULL
-                  AND i.seller_id GLOB '[0-9]*'
-                  AND s.score >= ?
-                  AND COALESCE(s.match_state, 'ok') NOT IN ('conflict', 'miss')
-                  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.item_id = i.item_id)
-                ORDER BY s.score DESC, i.last_seen_at DESC
-                LIMIT ?""",
+            """WITH ranked AS (
+                SELECT i.item_id, i.title, i.price, i.seller_id, i.seller_nick, i.desc,
+                       i.labels_json, s.score, s.llm_json, s.watch_id, i.last_seen_at,
+                       ROW_NUMBER() OVER (PARTITION BY i.item_id ORDER BY s.score DESC,s.watch_id) AS rn
+            """ + _AUTO_ELIGIBLE + """
+                AND NOT EXISTS (SELECT 1 FROM send_ledger l WHERE l.item_id=i.item_id)
+            ) SELECT * FROM ranked WHERE rn=1 ORDER BY score DESC,last_seen_at DESC LIMIT ?""",
             (int(min_score), max(1, limit)),
         ).fetchall()
     return [dict(row) for row in rows]
 
 
 def auto_send_count_since(since_iso: str) -> int:
-    """统计某时间点之后自动发送成功了几条（用 request_id 前缀区分）。"""
     with db() as conn:
-        row = conn.execute(
-            """SELECT COUNT(*) AS n FROM messages
-                WHERE status = 'sent' AND created_at >= ?
-                  AND request_id LIKE 'auto:%'""",
-            (since_iso,),
-        ).fetchone()
-    return int(row["n"]) if row else 0
+        return int(conn.execute(_AUTO_USED, (since_iso,)).fetchone()[0])
+
+
+def reserve_send(rid: str, item_id: str, seller_id: str, auto_watch: int | None,
+                 *, check_only: bool = False) -> bool:
+    """选中商品后及点击前重新核对。异常中断的 pending 继续占用额度。"""
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        settings = dict(conn.execute("SELECT key,value FROM settings"))
+        if settings.get("contact_enabled") != "1":
+            return False
+        stamp = now_iso()
+        if auto_watch is not None:
+            if settings.get("chat_auto_send_enabled") != "1":
+                return False
+            try:
+                minimum = max(1, int(settings.get("chat_auto_send_min_score", "85")))
+                limit = int(settings.get("chat_auto_send_daily_limit", "10"))
+            except ValueError:
+                return False
+            if limit < 1:
+                return False
+            if not conn.execute("SELECT 1 " + _AUTO_ELIGIBLE + """
+                    AND i.item_id=? AND i.seller_id=? AND s.watch_id=?
+                    AND NOT EXISTS (SELECT 1 FROM send_ledger l
+                        WHERE l.item_id=i.item_id AND l.request_id!=?)""",
+                    (minimum, item_id, seller_id, auto_watch, rid)).fetchone():
+                return False
+            today = stamp[:10] + "T00:00:00"
+            used = conn.execute(_AUTO_USED + " AND request_id!=?", (today, rid)).fetchone()[0]
+            if used >= limit:
+                return False
+        if check_only:
+            cursor = conn.execute("""UPDATE send_ledger SET created_at=?
+                WHERE request_id=? AND item_id=? AND status='pending'""", (stamp, rid, item_id))
+        else:
+            cursor = conn.execute("INSERT OR IGNORE INTO send_ledger VALUES (?,?, 'pending',?)",
+                                  (rid, item_id, stamp))
+        conn.execute("COMMIT")
+        return cursor.rowcount == 1
 
 
 # --------------------------------------------------------------------------- 告警与运行
@@ -1851,21 +2005,71 @@ def alert_exists(item_id: str, watch_id: int, price: Optional[float]) -> bool:
     """同一个商品同一个价格只推一次：分数微调不该重复打扰。"""
     with db() as conn:
         row = conn.execute(
-            "SELECT 1 FROM alerts WHERE item_id = ? AND watch_id = ? AND price IS ?",
+            "SELECT 1 FROM alerts WHERE ok=1 AND item_id = ? AND watch_id = ? AND price IS ?",
             (item_id, watch_id, price),
         ).fetchone()
     return row is not None
 
 
+def _after(seconds: int) -> str:
+    return (datetime.now() + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+def claim_alert(item_id: str, watch_id: int, price: Optional[float], score: int,
+                *, defer: bool = False) -> dict | None:
+    """等待 AI 最多两分钟。投递前领取短租约，避免扫描与重试并发推送。"""
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""SELECT * FROM alerts WHERE item_id=? AND watch_id=? AND price IS ?
+                              ORDER BY ok DESC LIMIT 1""", (item_id, watch_id, price)).fetchone()
+        if row is None:
+            cursor = conn.execute("""INSERT INTO alerts(item_id,watch_id,price,score,channel,due_at,created_at)
+                VALUES (?,?,?,?,?,?,?)""", (item_id, watch_id, price, score,
+                                            "await_ai" if defer else "", _after(120), now_iso()))
+            row = conn.execute("SELECT * FROM alerts WHERE id=?", (cursor.lastrowid,)).fetchone()
+        elif (defer or row["ok"] or row["attempts"] >= 4 or
+              (row["channel"] != "await_ai" and (row["due_at"] or "") > now_iso())):
+            return None
+        if not defer:
+            conn.execute("UPDATE alerts SET channel='sending', due_at=?, score=? WHERE id=?",
+                         (_after(300), score, row["id"]))
+        conn.execute("COMMIT")
+        return dict(row)
+
+
+def delay_alert(alert_id: int) -> None:
+    with db() as conn:
+        conn.execute("UPDATE alerts SET due_at=? WHERE id=? AND ok=0", (_after(300), alert_id))
+
+
+def finish_alert(row: dict, results: dict[str, bool], payload: dict) -> int:
+    failed = ",".join(channel for channel, ok in results.items() if not ok)
+    attempts = row["attempts"] + 1
+    delay = [60, 300, 900][attempts - 1] if failed and attempts < 4 else None
+    with db() as conn:
+        conn.execute("""UPDATE alerts SET channel=?,ok=?,payload_json=?,failed_channels=?,
+            attempts=?,due_at=?,created_at=? WHERE id=?""",
+            (",".join(results) or "console", int(not failed), json.dumps(payload, ensure_ascii=False),
+             failed, attempts, _after(delay) if delay else None, now_iso(), row["id"]))
+    return attempts
+
+
+def due_alerts() -> list[dict]:
+    with db() as conn:
+        return [dict(row) for row in conn.execute("""
+            SELECT a.* FROM alerts a JOIN watches w ON w.id=a.watch_id
+              JOIN items i ON i.item_id=a.item_id
+              JOIN scores s ON s.item_id=a.item_id AND s.watch_id=a.watch_id
+            WHERE a.ok=0 AND a.due_at<=? AND w.enabled=1 AND w.notify=1
+              AND i.price IS a.price AND i.sold_at IS NULL AND s.score>=w.min_score
+            ORDER BY a.due_at LIMIT 20""", (now_iso(),))]
+
+
 def alert_add(item_id: str, watch_id: int, price: Optional[float], score: int,
               channel: str, ok: bool, payload: dict) -> None:
-    with db() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO alerts(item_id, watch_id, price, score, channel, ok, "
-            "payload_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
-            (item_id, watch_id, price, score, channel, int(ok),
-             json.dumps(payload, ensure_ascii=False), now_iso()),
-        )
+    row = claim_alert(item_id, watch_id, price, score)
+    if row:
+        finish_alert(row, {channel: ok}, payload)
 
 
 def run_start(watch_id: int) -> int:

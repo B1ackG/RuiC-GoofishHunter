@@ -690,7 +690,7 @@ onBeforeUnmount(() => {
           <div>
             <h2 class="font-display text-[17px] font-semibold text-ink">AI 与阈值</h2>
             <p class="mt-1 text-[11.5px] leading-relaxed text-ink-2">
-              默认纯手动：在商品详情里点「让 AI 复核」只分析那一条。打开自动复核后，会在闲时（没有扫描、没有评分时）只挑目前在跑的关注下 ≥60 分的前 N 条送 AI，复核完合成分仍过线才推送；暂停的关注不花这份钱。
+              默认纯手动：在商品详情里点「让 AI 复核」只分析那一条。打开自动复核后，会在闲时（没有扫描、没有评分时）把目前在跑的关注下所有从未复核的在售商品送 AI（按分数排队，每次最多 N 条），复核完合成分仍过线才推送；结论过期的不会自动重跑，需手动复核；暂停的关注不花这份钱。
             </p>
           </div>
         </div>
@@ -714,8 +714,8 @@ onBeforeUnmount(() => {
 
         <div class="mt-4 flex items-center justify-between gap-4 border-b border-line pb-3.5">
           <div>
-            <p class="text-[12.5px] text-ink">自动复核头部候选</p>
-            <p class="mt-0.5 text-[10.5px] text-muted">关掉后只在商品详情里手动复核单条；打开后等扫描/评分空下来，只复核目前在跑的关注下的商品</p>
+            <p class="text-[12.5px] text-ink">自动复核全部商品</p>
+            <p class="mt-0.5 text-[10.5px] text-muted">关掉后只在商品详情里手动复核单条；打开后等扫描/评分空下来，逐条复核目前在跑的关注下所有从未复核的在售商品（过期结论留手动复核）</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <span class="text-[10.5px]" :class="form.llm_auto === '1' ? 'text-jade' : 'text-muted'">
@@ -843,7 +843,7 @@ onBeforeUnmount(() => {
               autocomplete="off"
             />
           </FormField>
-          <FormField label="每次复核条数" help="只在自动复核开启时生效，闲时按分数取前 N 条">
+          <FormField label="每次复核条数" help="只在自动复核开启时生效，每次闲时最多复核 N 条（按分数从高到低，过期结论不自动重跑）">
             <input v-model="form.llm_top_n" type="number" min="0" class="field num" />
           </FormField>
           <FormField label="最少样本数" help="市场样本少于这个数就不比价">
