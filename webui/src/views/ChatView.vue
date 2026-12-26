@@ -42,9 +42,34 @@ const contactEnabled = computed(() => convData.value?.contact_enabled === true)
 const autoSuggest = computed(() => convData.value?.auto_suggest === true)
 const monitorEnabled = computed(() => convData.value?.monitor_enabled === true)
 
-const observed = computed<ChatMessage[]>(() =>
-  (detail.value?.messages ?? []).filter((message) => message.role === 'observed').slice().reverse(),
-)
+const observed = computed(() => {
+  const rows = detail.value?.messages ?? []
+  const meTexts = new Set<string>()
+  const items: Array<{ key: string; direction: string; text: string; created_at: string }> = []
+  for (const message of rows) {
+    if (message.role !== 'observed') continue
+    if (message.direction === 'me') meTexts.add(message.text.trim())
+    items.push({
+      key: `m${message.id}`,
+      direction: message.direction,
+      text: message.text,
+      created_at: message.created_at,
+    })
+  }
+  // 通过本程序发出的消息记在审计表里；补全会话前也要能看到自己发过的话
+  for (const audit of detail.value?.audit ?? []) {
+    if (audit.status !== 'sent') continue
+    if (meTexts.has(audit.text.trim())) continue
+    items.push({
+      key: `a${audit.id}`,
+      direction: 'me',
+      text: audit.text,
+      created_at: audit.created_at,
+    })
+  }
+  items.sort((a, b) => a.created_at.localeCompare(b.created_at))
+  return items
+})
 const suggestions = computed<ChatMessage[]>(() =>
   (detail.value?.messages ?? [])
     .filter((message) => message.role === 'suggestion' && message.state === 'draft')
@@ -322,7 +347,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
             <div v-else class="space-y-3">
               <div
                 v-for="message in observed"
-                :key="message.id"
+                :key="message.key"
                 class="flex"
                 :class="message.direction === 'me' ? 'justify-end' : 'justify-start'"
               >

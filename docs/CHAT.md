@@ -76,7 +76,7 @@ https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 每个监听周期只打开 **1 个页面**（`https://www.goofish.com/im`），解析页面自身 IM WebSocket 推来的会话列表帧，不再逐个打开会话页：
 
 1. 会话列表帧里每个会话都带 `itemId`、`itemSellerId`、`itemTitle`、最后一条消息的文本 / 发送者 / 时间 / `messageId`；
-2. 只看「最后一条是卖家发的」会话，用 `modifyTime` 和已入库的 `raw.ts` 比较，没变化就跳过；
+2. 只看「最后一条是卖家发的」会话，用 `modifyTime` 和已入库的 `raw.ts` 比较，没变化就跳过；最后一条是我方消息时也会入库（`direction=me, state=seen`），不提醒、不产生未读，供会话页展示和 AI 上下文使用；
 3. 新消息写入 `chat_messages(role=observed, state=new)`，用 `sha1(item|seller|messageId)` 去重，并通过已配置的通知渠道提醒；
 4. 有 `unread` 时即使时间没变也会重读，避免漏掉同一毫秒的连发。
 
@@ -84,7 +84,7 @@ https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 
 **基线**：某个会话第一次被监听到时，历史消息照常入库但标成 `seen`，避免刚开启就把几天的旧消息全推一遍。只有「已经监听到过这个会话」或「我们主动发过消息 + 消息在 6 小时内」的回复才算 `new`。
 
-**补全上下文**（可选）：检测到新回复且 `chat_auto_reply_enabled=1` 时，会像人一样停 6–12 秒，再打开 **最多 1 个** 会话页把历史补齐（只补库、不重复提醒）。补全途中撞上验证码会记一条 warn 并结束本轮，不会把整轮监听判失败。
+**补全上下文**（可选）：检测到新回复且 `chat_auto_reply_enabled=1` 时，会像人一样停 6–12 秒，再打开 **最多 1 个** 会话页把历史补齐（只补库、不重复提醒）。**双方消息都会入库**（`direction=seller|me`，按消息真实时间写 `created_at`），这样会话页能看到自己发过的话，AI 也不会误以为自己还没回复。补全途中撞上验证码会记一条 warn 并结束本轮，不会把整轮监听判失败。
 
 > 注意：闲鱼 IM 的类名带哈希，DOM 只作兜底（`JS_EXTRACT_IM_MESSAGES`）。真正的数据来源是 WebSocket 帧，页面改版时优先用 `scripts/probe_im_ws.py` 重新校准，见下文。
 
@@ -92,7 +92,7 @@ https://www.goofish.com/im?itemId={item_id}&peerUserId={seller_id}
 
 `chat_auto_reply_enabled` 默认开启，监听循环会把 `state=new` 的卖家消息交给 AI：
 
-- 上下文 = 监听到的卖家消息 + `messages` 表里我方已发送的话术，按时间正序；
+- 上下文 = 监听到的双方消息（卖家 + 我方，含手动在闲鱼发的） + `messages` 表里我方已发送的话术，按消息时间正序，同一句话按文本去重；
 - 复用 `scoring/llm.py` 的 OpenAI 兼容网关（同一个 Base URL / Key / Model）；
 - 生成 30–100 字口语化回复建议，写入 `chat_messages(role=suggestion, state=draft)`；
 - **绝不自动发送**。在「会话」页可以采纳并编辑，确认后手动发送。

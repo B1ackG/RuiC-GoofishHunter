@@ -1702,6 +1702,7 @@ def chat_message_add(
     reply_to: Optional[int] = None,
     model: str = "",
     raw: Optional[dict] = None,
+    created_at: str = "",
 ) -> Optional[int]:
     """写一条会话消息。fingerprint 重复时返回 None（幂等去重）。"""
     fp = (fingerprint or "").strip()
@@ -1711,6 +1712,7 @@ def chat_message_add(
         fp = hashlib.sha1(
             f"{item_id}|{seller_id}|{direction}|{role}|{reply_to or 0}|{(text or '').strip()}".encode("utf-8")
         ).hexdigest()
+    stamp = (created_at or "").strip() or now_iso()
     with db() as conn:
         cursor = conn.execute(
             """INSERT INTO chat_messages(item_id, seller_id, seller_nick, account, direction,
@@ -1720,7 +1722,7 @@ def chat_message_add(
             (
                 item_id, seller_id, seller_nick, account, direction, role, text,
                 fp, state, reply_to, model,
-                json.dumps(raw or {}, ensure_ascii=False), now_iso(),
+                json.dumps(raw or {}, ensure_ascii=False), stamp,
             ),
         )
         return int(cursor.lastrowid) if cursor.rowcount else None
@@ -1743,7 +1745,7 @@ def chat_messages_for_item(item_id: str, limit: int = 50) -> list[dict]:
 
 def chat_observed_exists(item_id: str, seller_id: str = "") -> bool:
     """这个会话以前有没有监听到过卖家消息（用来区分「首次建基线」和「真新回复」）。"""
-    sql = "SELECT 1 FROM chat_messages WHERE role = 'observed' AND item_id = ?"
+    sql = "SELECT 1 FROM chat_messages WHERE role = 'observed' AND direction = 'seller' AND item_id = ?"
     args: list = [item_id]
     if seller_id:
         sql += " AND seller_id = ?"
@@ -1765,7 +1767,7 @@ def item_has_sent_message(item_id: str) -> bool:
 
 def chat_last_observed_ts(item_id: str, seller_id: str = "") -> int:
     """最近一条已监听消息的时间戳（毫秒），存在 raw.ts 里；没有则 0。"""
-    sql = ("SELECT raw_json FROM chat_messages WHERE role = 'observed' AND item_id = ?")
+    sql = ("SELECT raw_json FROM chat_messages WHERE role = 'observed' AND direction = 'seller' AND item_id = ?")
     args: list = [item_id]
     if seller_id:
         sql += " AND seller_id = ?"
@@ -1848,13 +1850,13 @@ def chat_mark_read(item_id: str = "") -> None:
         if item_id:
             conn.execute(
                 """UPDATE chat_messages SET state = 'seen'
-                    WHERE role = 'observed' AND state = 'new' AND item_id = ?""",
+                    WHERE role = 'observed' AND direction = 'seller' AND state = 'new' AND item_id = ?""",
                 (item_id,),
             )
         else:
             conn.execute(
                 """UPDATE chat_messages SET state = 'seen'
-                    WHERE role = 'observed' AND state = 'new'"""
+                    WHERE role = 'observed' AND direction = 'seller' AND state = 'new'"""
             )
 
 
@@ -1871,7 +1873,7 @@ def chat_mark_seen_before(cutoff_iso: str) -> None:
     with db() as conn:
         conn.execute(
             """UPDATE chat_messages SET state = 'seen'
-                WHERE role = 'observed' AND state = 'new' AND created_at < ?""",
+                WHERE role = 'observed' AND direction = 'seller' AND state = 'new' AND created_at < ?""",
             (cutoff_iso,),
         )
 
@@ -1903,7 +1905,7 @@ def chat_conversations(limit: int = 50, *, only_new: bool = False) -> list[dict]
             data = dict(row)
             last = conn.execute(
                 """SELECT text, direction, role, created_at FROM chat_messages
-                    WHERE item_id = ? AND seller_id = ?
+                    WHERE item_id = ? AND seller_id = ? AND role = 'observed'
                     ORDER BY id DESC LIMIT 1""",
                 (data["item_id"], data["seller_id"]),
             ).fetchone()
@@ -1921,7 +1923,8 @@ def chat_conversations(limit: int = 50, *, only_new: bool = False) -> list[dict]
 def chat_unseen_count() -> int:
     with db() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM chat_messages WHERE role = 'observed' AND state = 'new'"
+            """SELECT COUNT(*) AS n FROM chat_messages
+                WHERE role = 'observed' AND direction = 'seller' AND state = 'new'"""
         ).fetchone()
     return int(row["n"]) if row else 0
 

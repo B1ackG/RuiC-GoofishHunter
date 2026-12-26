@@ -585,7 +585,7 @@ def chat_messages(item_id: str = Query(min_length=1), limit: int = Query(default
     return {
         "item": item,
         "messages": repo.chat_messages_for_item(item_id, limit=limit),
-        "audit": repo.messages_for_item(item_id, limit=10),
+        "audit": repo.messages_for_item(item_id, limit=50),
     }
 
 

@@ -35,6 +35,33 @@ from hunter.goofish.errors import (
 def _is_cooldown_notice(exc: BaseException) -> bool:
     """ensure_login / send_chat 在已冷却时抛的提示，不是一次新的风控命中。"""
     return "风控冷却中" in str(exc)
+
+
+def _iso_from_ms(ts_ms: object) -> str:
+    """IM 消息时间是毫秒时间戳；转成本地 ISO 供会话页展示与排序。无效则返回空串。"""
+    try:
+        value = int(ts_ms or 0)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    if value > 10_000_000_000:  # 毫秒
+        value = value / 1000
+    try:
+        return datetime.fromtimestamp(value).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _norm_chat_text(value: object) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _iso_to_ms(value: object) -> int:
+    try:
+        return int(datetime.fromisoformat(str(value or "")).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return 0
 from hunter.goofish.query import SearchQuery
 from hunter.goofish.session import BrowserHub
 from hunter.logbus import BUS
@@ -1540,6 +1567,7 @@ class Pipeline:
             #    列表帧已经带「最后一条消息 + 发送者 + 时间」，够判断有没有新回复；
             #    不再逐个打开会话页——连续打开 3 个会话页就会触发全屏验证码。
             touched: list[dict] = []
+            import hashlib
             for conv in inbox[:max_conv]:
                 item_id = str(conv.get("item_id") or "").strip()
                 seller_id = str(conv.get("seller_id") or "").strip()
@@ -1548,18 +1576,44 @@ class Pipeline:
                     # 没有数字 ID 的会话无法稳定去重，也无法关联商品
                     continue
                 last_sender = str(conv.get("last_sender") or "").strip()
-                if last_sender and last_sender != seller_id:
-                    # 最后一条是我方/系统消息：这个会话没有卖家新回复
-                    stats["skipped"] += 1
-                    continue
                 conv_ts = self._int_or_zero(conv.get("ts"))
                 unread = self._int_or_zero(conv.get("unread"))
-                last_ts = repo.chat_last_observed_ts(item_id, seller_id)
-                if conv_ts and last_ts and conv_ts <= last_ts and not unread:
+                text = _norm_chat_text(conv.get("last_message"))
+                if len(text) < 2:
                     stats["skipped"] += 1
                     continue
-                text = re.sub(r"\s+", " ", str(conv.get("last_message") or "")).strip()
-                if len(text) < 2:
+                if not nick:
+                    item_row = repo.item_get(item_id) or {}
+                    nick = str(item_row.get("seller_nick") or "").strip()
+                msg_id = str(conv.get("last_message_id") or "").strip()
+
+                if last_sender and last_sender != seller_id:
+                    # 最后一条是我方消息：不提醒、不生成建议，但照样入库，
+                    # 这样会话页能看到自己发的消息，AI 也能拿到完整上下文。
+                    key = msg_id or f"me:{text}"
+                    fp = hashlib.sha1(
+                        f"im|{item_id}|{seller_id}|{key}".encode("utf-8")
+                    ).hexdigest()
+                    added = repo.chat_message_add(
+                        item_id=item_id, seller_id=seller_id, seller_nick=nick,
+                        account=account, direction="me", role="observed",
+                        text=text, fingerprint=fp, state="seen",
+                        raw={
+                            "unread": unread,
+                            "ts": conv_ts,
+                            "message_id": msg_id,
+                            "source": source,
+                        },
+                        created_at=_iso_from_ms(conv_ts),
+                    )
+                    if added:
+                        stats["conversations"] += 1
+                    else:
+                        stats["skipped"] += 1
+                    continue
+
+                last_ts = repo.chat_last_observed_ts(item_id, seller_id)
+                if conv_ts and last_ts and conv_ts <= last_ts and not unread:
                     stats["skipped"] += 1
                     continue
                 observed_before = repo.chat_observed_exists(item_id, seller_id)
@@ -1569,11 +1623,6 @@ class Pipeline:
                 fresh_ms = 6 * 3600 * 1000
                 is_recent = bool(conv_ts) and (int(time.time() * 1000) - conv_ts) <= fresh_ms
                 notify = observed_before or (repo.item_has_sent_message(item_id) and is_recent)
-                if not nick:
-                    item_row = repo.item_get(item_id) or {}
-                    nick = str(item_row.get("seller_nick") or "").strip()
-                msg_id = str(conv.get("last_message_id") or "").strip()
-                import hashlib
                 fp = hashlib.sha1(
                     f"im|{item_id}|{seller_id}|{msg_id or text}".encode("utf-8")
                 ).hexdigest()
@@ -1588,6 +1637,7 @@ class Pipeline:
                         "message_id": msg_id,
                         "source": source,
                     },
+                    created_at=_iso_from_ms(conv_ts),
                 )
                 stats["conversations"] += 1
                 if first_time:
@@ -1616,25 +1666,30 @@ class Pipeline:
                     stats["failed"] += 1
                     BUS.emit("warn", f"补全会话上下文失败：{exc}", contact=True)
                     messages = []
-                # 历史消息只补库、不提醒：提醒已经在第 2 步按「最后一条」发过了
+                # 历史消息只补库、不提醒：提醒已经在第 2 步按「最后一条」发过了。
+                # 双方消息都要入库：只存卖家消息会让会话页看不到自己说过的话，
+                # 也会让 AI 建议误以为自己还没回复过。
                 for msg in messages:
-                    if str(msg.get("direction") or "seller") != "seller":
-                        continue
-                    text = re.sub(r"\s+", " ", str(msg.get("text") or "")).strip()
+                    direction = str(msg.get("direction") or "seller")
+                    if direction not in ("seller", "me"):
+                        direction = "seller"
+                    text = _norm_chat_text(msg.get("text"))
                     if len(text) < 2:
                         continue
                     msg_id = str(msg.get("message_id") or "").strip()
                     msg_ts = self._int_or_zero(msg.get("ts"))
-                    import hashlib
+                    key = msg_id or (text if direction == "seller" else f"me:{text}")
                     fp = hashlib.sha1(
-                        f"im|{conv.get('item_id')}|{conv.get('seller_id')}|{msg_id or text}".encode("utf-8")
+                        f"im|{conv.get('item_id')}|{conv.get('seller_id')}|{key}".encode("utf-8")
                     ).hexdigest()
                     repo.chat_message_add(
                         item_id=str(conv.get("item_id")), seller_id=str(conv.get("seller_id")),
                         seller_nick=str(conv.get("nick") or ""), account=account,
-                        direction="seller", role="observed", text=text,
+                        direction=direction, role="observed", text=text,
                         fingerprint=fp, state="seen",
-                        raw={"ts": msg_ts, "message_id": msg_id, "source": "deep"},
+                        raw={"ts": msg_ts, "message_id": msg_id, "source": "deep",
+                             "direction": direction},
+                        created_at=_iso_from_ms(msg_ts),
                     )
 
             if stats["new"]:
@@ -1679,26 +1734,51 @@ class Pipeline:
             return 0
 
     def conversation_context(self, item_id: str, limit: int = 40) -> list[dict]:
-        """合并监听到的卖家消息 + 我方发送审计，按时间正序给 AI 看。"""
-        merged: list[dict] = []
-        for row in repo.chat_messages_for_item(item_id, limit=limit):
+        """合并监听到的双方消息 + 我方发送审计，按时间正序给 AI 看。"""
+        rows: list[tuple[int, int, dict]] = []
+        seq = 0
+        observed_me_texts: set[str] = set()
+        chat_rows = sorted(
+            repo.chat_messages_for_item(item_id, limit=limit),
+            key=lambda row: row.get("id") or 0,
+        )
+        for row in chat_rows:
             if row.get("role") not in ("observed", "sent"):
                 continue
-            merged.append({
+            if row.get("direction") == "me":
+                observed_me_texts.add(_norm_chat_text(row.get("text")))
+            raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+            try:
+                ts = int(raw.get("ts") or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            if ts <= 0:
+                ts = _iso_to_ms(row.get("created_at"))
+            rows.append((ts, seq, {
                 "direction": row.get("direction"),
                 "text": row.get("text"),
                 "created_at": row.get("created_at") or "",
-            })
-        for row in repo.messages_for_item(item_id, limit=limit):
+            }))
+            seq += 1
+        audit_rows = sorted(
+            repo.messages_for_item(item_id, limit=limit),
+            key=lambda row: row.get("id") or 0,
+        )
+        for row in audit_rows:
             if row.get("status") != "sent":
                 continue
-            merged.append({
+            # 通过本程序发出的消息，补全会话上下文时也会作为 direction=me 入库，
+            # 按文本去重，避免 AI 看到同一句话两遍。
+            if _norm_chat_text(row.get("text")) in observed_me_texts:
+                continue
+            rows.append((_iso_to_ms(row.get("created_at")), seq, {
                 "direction": "me",
                 "text": row.get("text"),
                 "created_at": row.get("created_at") or "",
-            })
-        merged.sort(key=lambda entry: entry["created_at"])
-        return merged[-limit:]
+            }))
+            seq += 1
+        rows.sort(key=lambda item: (item[0], item[1]))
+        return [entry for _, _, entry in rows[-limit:]]
 
     async def generate_suggestions(self, limit: int = 8) -> dict:
         """给 state=new 的卖家消息生成 AI 回复建议草稿（不发送）。"""

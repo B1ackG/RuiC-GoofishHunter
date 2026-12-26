@@ -196,8 +196,8 @@ async def test_monitor_old_history_is_not_notified(fresh_db):
     assert repo.chat_messages_for_item("1001")[0]["state"] == "seen"
 
 
-async def test_monitor_ignores_conversation_whose_last_message_is_mine(fresh_db):
-    """最后一条是我方消息：没有卖家新回复，不该入库。"""
+async def test_monitor_records_my_message_without_notifying(fresh_db):
+    """最后一条是我方消息：不提醒，但要入库，会话页才能看到自己发过的话。"""
     repo.account_ensure("default")
     now_ms = int(time.time() * 1000)
     hub = FakeMonitorHub(inbox=[{
@@ -207,7 +207,73 @@ async def test_monitor_ignores_conversation_whose_last_message_is_mine(fresh_db)
     }])
     result = await Pipeline(hub=hub).monitor_replies()
     assert result["new"] == 0
-    assert repo.chat_messages_for_item("1001") == []
+    rows = repo.chat_messages_for_item("1001")
+    assert len(rows) == 1
+    assert rows[0]["direction"] == "me"
+    assert rows[0]["state"] == "seen"
+    assert repo.chat_unseen_count() == 0
+    # 同一条不重复入库
+    again = await Pipeline(hub=hub).monitor_replies()
+    assert again["new"] == 0
+    assert len(repo.chat_messages_for_item("1001")) == 1
+
+
+async def test_monitor_deep_read_keeps_my_messages_for_ai(fresh_db, monkeypatch):
+    """补全会话上下文时，我方消息也要入库并进入 AI 上下文。"""
+    repo.account_ensure("default")
+    repo.item_upsert_card(_item())
+    now_ms = int(time.time() * 1000)
+    # 之前监听到过这个会话，这次卖家新回复才算 new 并触发补全上下文
+    import hashlib
+    repo.chat_message_add(
+        item_id="1001", seller_id="9001", direction="seller", role="observed",
+        text="在的",
+        fingerprint=hashlib.sha1(b"im|1001|9001|s1").hexdigest(),
+        state="seen", raw={"ts": now_ms + 1000, "message_id": "s1"},
+    )
+    hub = FakeMonitorHub(
+        inbox=[{
+            "item_id": "1001", "seller_id": "9001", "nick": "小明",
+            "last_message": "最低 1800", "last_sender": "9001",
+            "last_message_id": "s2", "ts": now_ms + 2000, "unread": 1,
+        }],
+        conversations={"1001": [
+            {"direction": "me", "text": "你好，这台还在吗", "ts": now_ms, "message_id": "m1"},
+            {"direction": "seller", "text": "在的", "ts": now_ms + 1000, "message_id": "s1"},
+            {"direction": "me", "text": "1800 能出吗", "ts": now_ms + 1500, "message_id": "m2"},
+            {"direction": "seller", "text": "最低 1800", "ts": now_ms + 2000, "message_id": "s2"},
+        ]},
+    )
+    pipeline = Pipeline(hub=hub)
+    pipeline._deep_read_delay = (0.0, 0.0)
+    result = await pipeline.monitor_replies()
+    assert result["new"] == 1
+    rows = repo.chat_messages_for_item("1001")
+    by_dir = {}
+    for row in rows:
+        by_dir.setdefault(row["direction"], []).append(row["text"])
+    assert set(by_dir["me"]) == {"你好，这台还在吗", "1800 能出吗"}
+    assert set(by_dir["seller"]) == {"在的", "最低 1800"}
+    # 我方消息不产生未读
+    assert repo.chat_unseen_count() == 1
+
+    context = pipeline.conversation_context("1001")
+    assert [c["direction"] for c in context] == ["me", "seller", "me", "seller"]
+    assert [c["text"] for c in context] == ["你好，这台还在吗", "在的", "1800 能出吗", "最低 1800"]
+
+
+async def test_conversation_context_dedupes_sent_audit_against_observed_me(fresh_db):
+    repo.item_upsert_card(_item())
+    repo.chat_message_add(item_id="1001", seller_id="9001", direction="me",
+                          role="observed", text="你好，这台还在吗", fingerprint="me1",
+                          state="seen")
+    repo.message_add(item_id="1001", text="你好，这台还在吗", status="sent",
+                     seller_id="9001", request_id="r1")
+    repo.chat_message_add(item_id="1001", seller_id="9001", direction="seller",
+                          role="observed", text="在的", fingerprint="s1", state="seen")
+    context = Pipeline(hub=FakeMonitorHub()).conversation_context("1001")
+    assert [c["direction"] for c in context] == ["me", "seller"]
+    assert [c["text"] for c in context] == ["你好，这台还在吗", "在的"]
 
 
 async def test_generate_suggestions_merges_sent_history(fresh_db, monkeypatch):
